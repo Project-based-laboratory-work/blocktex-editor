@@ -122,12 +122,26 @@ def row_records(gt: IRDocument, page_no: int, pr: PageRows) -> tuple[list[dict],
     return rows, pairs
 
 
+def boundary_continues(path: str):
+    """区切りの専門家（AI）。並列で動く作り手ごとに1回だけ読む"""
+    from hybrid_extractor.ai_experts import boundary_expert
+
+    if path not in _BOUNDARY:
+        _BOUNDARY[path] = boundary_expert(Path(path))
+    return _BOUNDARY[path]
+
+
+_BOUNDARY: dict = {}
+
+
 def make_doc(args: tuple[int, int, str, str]) -> dict | None:
     """1文書分を作って保存し、manifest に載せる情報を返す。コンパイルに失敗したら None"""
     index, seed, lang, out, *rest = args
+    variant = rest[0] if rest else None
+    boundary = rest[1] if len(rest) > 1 else None
     doc_id = f"{index:05d}"
     rng = random.Random(seed * 1_000_003 + index)
-    tex, blocks, style = random_document(rng, lang, rest[0] if rest else None)
+    tex, blocks, style = random_document(rng, lang, variant)
     out_dir = Path(out)
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -135,7 +149,9 @@ def make_doc(args: tuple[int, int, str, str]) -> dict | None:
         except subprocess.CalledProcessError:
             return None
         gt = build_ground_truth(str(pdf), blocks, source=f"{doc_id}.pdf", two_column=style.two_column)
-        pages = extract_blocks(str(pdf))
+        # ブロックの切り方は、使うときと同じにする（--boundary。AI の区切りの専門家）。学習データだけルールで切ると、
+        # AI で切った（行をよくつないだ）ブロックが学習で見たことのない形になり、ラベルの専門家が外す（FINDINGS.md 4.10）
+        pages = extract_blocks(str(pdf), boundary_continues(boundary)) if boundary else extract_blocks(str(pdf))
         rule_labels = label_pages(pages)
         with pymupdf.open(pdf) as opened:
             page_infos = [page_rows(p) for p in opened]
@@ -173,13 +189,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=0, help="同じ seed なら同じデータになる。train と val は変える")
     parser.add_argument("--workers", type=int, default=8, help="同時に作る数（CPUのコア数まで）")
     add_variant_args(parser)
+    parser.add_argument("--boundary", help="ブロックを切るのに使う区切りの専門家の重み（例: hybrid_extractor/checkpoints/lgbm_s0/boundary.lgb）。"
+                                           "無ければルールで切る")
     args = parser.parse_args(argv)
     variant = variant_from_args(args)
 
     out = Path(args.out)
     (out / "docs").mkdir(parents=True, exist_ok=True)
     (out / "pdfs").mkdir(parents=True, exist_ok=True)
-    jobs = [(i, args.seed, ["ja", "en"][i % 2], str(out), variant) for i in range(args.docs)]
+    jobs = [(i, args.seed, ["ja", "en"][i % 2], str(out), variant, args.boundary) for i in range(args.docs)]
     results = []
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         for k, result in enumerate(pool.map(make_doc, jobs), start=1):
@@ -193,7 +211,7 @@ def main(argv: list[str] | None = None) -> None:
     total: Counter = Counter()
     for r in results:
         total.update(r["counts"])
-    manifest = {"seed": args.seed, "variant": asdict(variant), "docs": results, "label_counts": dict(total.most_common())}
+    manifest = {"seed": args.seed, "variant": asdict(variant), "boundary": args.boundary, "docs": results, "label_counts": dict(total.most_common())}
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{len(results)}文書を {out} に作った")
     for label, n in total.most_common():

@@ -15,6 +15,7 @@
 """
 
 import math
+from functools import lru_cache
 import re
 import statistics
 import unicodedata
@@ -371,6 +372,18 @@ CHAR_FEATURE_NAMES = [
 ]
 
 
+@lru_cache(maxsize=4096)
+def char_category_flags_cached(c: str) -> tuple[float, ...]:
+    """char_category_flags と同じ（同じ文字は何度も出てくるので、1回計算したら覚えておく）"""
+    return tuple(char_category_flags(c))
+
+
+@lru_cache(maxsize=256)
+def font_flags(font: str) -> tuple[float, float, float]:
+    """書体の名前から分かる (太字の数式・黒板太字・和文)。書体の種類は少ないので覚えておく"""
+    return float(bool(BF_FONT.search(font))), float(bool(BB_FONT.search(font))), float(bool(CJK_FONT.search(font)))
+
+
 def char_category_flags(c: str) -> list[float]:
     o = ord(c[0]) if c else 0
     return [
@@ -408,10 +421,10 @@ def char_features(chars: list[dict], block_size: float, width: float, height: fl
     chars は inline_math_data.py の記録（bbox・baseline は 0〜1）か、抽出器の文字（pt）を to_char_records で直したもの"""
     bases = line_baselines(chars)
     size = block_size or 10.0
+    maths = [is_math(ch) for ch in chars]   # 前後の文字でも使うので、1回だけ求める
     feats = []
     for k, ch in enumerate(chars):
         synthetic = ch["bbox"] is None
-        font = ch["font"]
         prev = chars[k - 1] if k > 0 else None
         nxt = chars[k + 1] if k + 1 < len(chars) else None
         if synthetic:
@@ -426,12 +439,10 @@ def char_features(chars: list[dict], block_size: float, width: float, height: fl
         feats.append([
             float(synthetic and ch["c"] != "\n"),
             float(ch["c"] == "\n"),
-            float(is_math(ch)),   # 数式の文字（書体の名前＋短い斜体の英字・ギリシャ文字。extract.mark_char_kinds）
+            float(maths[k]),      # 数式の文字（書体の名前＋短い斜体の英字・ギリシャ文字。extract.mark_char_kinds）
             float(is_mono(ch)),   # 等幅（送り幅で決める）
-            float(bool(BF_FONT.search(font))),
-            float(bool(BB_FONT.search(font))),
-            float(bool(CJK_FONT.search(font))),
-            *char_category_flags(ch["c"]),
+            *font_flags(ch["font"]),
+            *char_category_flags_cached(ch["c"]),
             (ch["size"] / size) if not synthetic else 1.0,
             float(not synthetic and ch["size"] < size * 0.85),
             shift,                                           # ベースラインのずれ（上付きは負、下付きは正）
@@ -440,8 +451,8 @@ def char_features(chars: list[dict], block_size: float, width: float, height: fl
             gap_before,
             gap_after,
             x_in_line,
-            float(bool(prev and is_math(prev))),
-            float(bool(nxt and is_math(nxt))),
+            float(k > 0 and maths[k - 1]),
+            float(k + 1 < len(chars) and maths[k + 1]),
         ])
     return feats
 

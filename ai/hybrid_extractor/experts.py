@@ -45,6 +45,9 @@ class Expert:
     name: str                                   # 専門家の名前（どの専門家が決めたかを記録するため）
     label: str                                  # この専門家が答えるラベル
     judge: Callable[[Block, DocInfo], float]    # 自分のラベルである自信 0〜1
+    # 手がかりの並び（ブロックの数 × 手がかり）→ 自信の並び。まとめて判定できる専門家（AI）だけが持つ。
+    # 1ブロックずつ judge を呼ぶより、1回で全部判定するほうがずっと速い（答えは同じ）
+    judge_many: Callable[[list[list[float]]], list[float]] | None = None
 
 
 def text_of(block: Block) -> str:
@@ -93,6 +96,9 @@ RULE_EXPERTS = {
 class InlineMathExpert:
     name: str                                               # 専門家の名前
     find: Callable[[list[dict], float, float], list[tuple[int, int]]]  # (文字の並び, 幅, 高さ) → 数式の範囲の一覧
+    # いくつもの段落を1回で探す（[(文字の並び, 幅, 高さ), …] → 段落ごとの数式の範囲）。まとめて計算できる専門家（AI）だけが持つ。
+    # 答えは find を1段落ずつ呼んだときと同じで、速い
+    find_many: Callable[[list[tuple[list[dict], float, float]]], list[list[tuple[int, int]]]] | None = None
 
 
 # 名前 → 文中の数式の専門家。比較実験の --finder で選ぶ

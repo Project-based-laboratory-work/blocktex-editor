@@ -95,21 +95,43 @@ def boundary_examples(docs: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndar
     return np.array(x, dtype=np.float32), np.array(y, dtype=np.float32), np.array(rule, dtype=np.float32)
 
 
+def fit_expert(args: argparse.Namespace, x, y, xv, yv, log: bool = False):
+    """--model で選んだ形（mlp / lgbm）の専門家を1人学習する。(テストの確率を出す関数, 保存する関数) を返す。
+    保存先の拡張子は、MLP が .pt、LightGBM が .lgb（ai_experts は拡張子で読み分ける）"""
+    if getattr(args, "model", "mlp") == "lgbm":
+        from hybrid_extractor.gbdt import predict_gbdt, save_gbdt, train_gbdt
+
+        booster = train_gbdt(x, y, xv, yv, seed=args.seed)
+
+        def save(stem: Path, config: dict, extra: dict) -> Path:
+            path = stem.with_suffix(".lgb")
+            save_gbdt(path, booster, {**config, **extra, "model": "lgbm"})
+            return path
+
+        return (lambda xt: predict_gbdt(booster, xt)), save
+    model, std, history = train_binary(x, y, xv, yv, hidden=args.hidden, epochs=args.epochs, seed=args.seed, log=log)
+
+    def save(stem: Path, config: dict, extra: dict) -> Path:
+        path = stem.with_suffix(".pt")
+        save_checkpoint(path, model, std, {**config, "hidden": args.hidden}, {**extra, "history": history})
+        return path
+
+    return (lambda xt: predict_binary(model, std, xt)), save
+
+
 def cmd_boundary(args: argparse.Namespace) -> None:
     print("区切りの専門家: 特徴を作る")
     x, y, _ = boundary_examples(load_docs("train"))
     xv, yv, _ = boundary_examples(load_docs("val"))
     xt, yt, rt = boundary_examples(load_docs("test"))
     print(f"  学習 {len(y)}組（続き {y.mean():.1%}）、検証 {len(yv)}組、テスト {len(yt)}組、特徴 {x.shape[1]}個")
-    model, std, history = train_binary(x, y, xv, yv, hidden=args.hidden, epochs=args.epochs, seed=args.seed)
-    ai = binary_scores(predict_binary(model, std, xt), yt)
+    predict, save = fit_expert(args, x, y, xv, yv)
+    ai = binary_scores(predict(xt), yt)
     rule = binary_scores(rt, yt)
     print("テスト用データでの比較（はい = 続き）")
     print("  " + show("ルール版", rule))
     print("  " + show("AI版", ai))
-    path = ckpt_dir() / "boundary.pt"
-    save_checkpoint(path, model, std, {"n_in": x.shape[1], "hidden": args.hidden, "features": PAIR_FEATURE_NAMES},
-                    {"test": {"ai": ai, "rule": rule}, "history": history})
+    path = save(ckpt_dir() / "boundary", {"n_in": x.shape[1], "features": PAIR_FEATURE_NAMES}, {"test": {"ai": ai, "rule": rule}})
     print(f"保存した: {path}")
 
 
@@ -169,18 +191,16 @@ def cmd_labels(args: argparse.Namespace) -> None:
         print(f"\n[{target}] の専門家（学習用の「はい」{(train['labels'] == target).sum()}件）")
         y = (train["labels"] == target).astype(np.float32)
         yv = (val["labels"] == target).astype(np.float32)
-        model, std, history = train_binary(train["x"], y, val["x"], yv, hidden=args.hidden, epochs=args.epochs,
-                                           log=args.verbose, seed=args.seed)
+        predict, save = fit_expert(args, train["x"], y, val["x"], yv, log=args.verbose)
         yt = (test["labels"] == target).astype(np.float32)
-        probs[target] = predict_binary(model, std, test["x"])
+        probs[target] = predict(test["x"])
         ai = binary_scores(probs[target], yt)
         rule = binary_scores((test["rules"] == target).astype(np.float32), yt)
         print("  " + show("ルール版", rule))
         print("  " + show("AI版", ai))
         summary[target] = {"ai": ai, "rule": rule}
-        save_checkpoint(ckpt_dir() / "labels" / f"{target}.pt", model, std,
-                        {"n_in": train["x"].shape[1], "hidden": args.hidden, "label": target,
-                         "features": BLOCK_FEATURE_NAMES}, {"test": summary[target], "epochs": len(history)})
+        save(ckpt_dir() / "labels" / target, {"n_in": train["x"].shape[1], "label": target, "features": BLOCK_FEATURE_NAMES},
+             {"test": summary[target]})
 
     decided = operator_decide(probs, test)
     labels = test["labels"]
@@ -417,6 +437,62 @@ def level_examples(docs: list[dict]) -> dict[str, np.ndarray]:
     return {"x": np.array(x, dtype=np.float32), "y": np.array(y), "rule": np.array(rule)}
 
 
+def level_sequences(docs: list[dict]) -> dict:
+    """文書ごとの見出しの並び（正解のレベルが 1〜3、読み順）。番号のある見出しはレベルが決まっている（fixed にその深さ、無ければ 0）。
+    見出しのレベルの CRF（遷移を数える・λ を選ぶ）と seqlab.py で使う"""
+    from hybrid_extractor.features import level_doc_info, level_features
+
+    x, y, fixed, doc = [], [], [], []
+    for d, document in enumerate(docs):
+        info = level_doc_info(document["pages"])
+        for page in document["pages"]:
+            for i, b in enumerate(page["blocks"]):
+                if b["label"] != "heading" or b.get("level") not in LEVELS:
+                    continue
+                m = SECTION_NUMBER.match((b.get("text") or "").strip())
+                x.append(level_features(page["blocks"], i, page, info))
+                y.append(b["level"])
+                fixed.append(min(3, m.group(0).strip().rstrip(".").count(".") + 1) if m else 0)
+                doc.append(d)
+    doc = np.array(doc)
+    return {"x": np.array(x, dtype=np.float32), "y": np.array(y), "fixed": np.array(fixed), "doc": doc,
+            "spans": [np.flatnonzero(doc == i) for i in np.unique(doc)]}
+
+
+def cmd_level_crf(args: argparse.Namespace) -> None:
+    """見出しのレベルの CRF の見直し役を作る（学習はしない）。レベルの専門家（levels/level1〜3）はそのまま使い、
+    「前の見出しのレベル → 次のレベル」の割合を学習データで数え、遷移の強さ λ を検証用データで選んで levels/transitions.json に保存する。
+    使うときは ai_experts.heading_levels_ai がビタビで並び全体のレベルを決める（FINDINGS.md 4.13）"""
+    from hybrid_extractor.ai_experts import expert_path, level_emissions, load_expert_many
+    from hybrid_extractor.crf import count_transitions, viterbi
+
+    train, val, test = (level_sequences(load_docs(s)) for s in ("train", "val", "test"))
+    models = [load_expert_many(expert_path(ckpt_dir() / "levels" / f"level{level}"))[0] for level in LEVELS]
+    trans, start = count_transitions([list(train["y"][s] - 1) for s in train["spans"]], len(LEVELS))
+
+    def decide(data: dict, lam: float) -> np.ndarray:
+        probs = np.stack([m(data["x"]) for m in models], axis=1)
+        emit = level_emissions(probs, data["fixed"])
+        out = np.zeros(len(data["y"]), dtype=int)
+        for span in data["spans"]:
+            out[span] = np.array(viterbi(emit[span], lam * trans, lam * start)) + 1
+        return out
+
+    def acc(data: dict, lam: float) -> float:
+        free = data["fixed"] == 0
+        return float((decide(data, lam)[free] == data["y"][free]).mean())
+
+    grid = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
+    scores = {lam: acc(val, lam) for lam in grid}
+    lam = max(grid, key=lambda g: (scores[g], -g))   # 同じなら弱いほう
+    print("検証用データ（番号の無い見出しの正解率）: " + "  ".join(f"λ={g} {v:.4f}" for g, v in scores.items()))
+    print(f"テスト用データ: CRF なし {acc(test, 0.0):.4f} → λ={lam} {acc(test, lam):.4f}")
+    path = ckpt_dir() / "levels" / "transitions.json"
+    path.write_text(json.dumps({"levels": LEVELS, "trans": trans.tolist(), "start": start.tolist(), "lambda": lam},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"保存した: {path}")
+
+
 def cmd_levels(args: argparse.Namespace) -> None:
     """見出しのレベルの専門家（レベル1・2・3 にそれぞれ MLP。一番自信のあるレベルを選ぶ）"""
     from hybrid_extractor.features import LEVEL_FEATURE_NAMES
@@ -426,13 +502,11 @@ def cmd_levels(args: argparse.Namespace) -> None:
           f"手がかり {train['x'].shape[1]}個")
     probs = []
     for level in LEVELS:
-        model, std, history = train_binary(train["x"], (train["y"] == level).astype(np.float32), val["x"],
-                                           (val["y"] == level).astype(np.float32), hidden=args.hidden, epochs=args.epochs,
-                                           log=False, seed=args.seed)
-        probs.append(predict_binary(model, std, test["x"]))
-        save_checkpoint(ckpt_dir() / "levels" / f"level{level}.pt", model, std,
-                        {"n_in": train["x"].shape[1], "hidden": args.hidden, "level": level, "features": LEVEL_FEATURE_NAMES},
-                        {"epochs": len(history)})
+        predict, save = fit_expert(args, train["x"], (train["y"] == level).astype(np.float32), val["x"],
+                                   (val["y"] == level).astype(np.float32))
+        probs.append(predict(test["x"]))
+        save(ckpt_dir() / "levels" / f"level{level}", {"n_in": train["x"].shape[1], "level": level,
+                                                         "features": LEVEL_FEATURE_NAMES}, {})
     ai = np.array(LEVELS)[np.stack(probs, axis=1).argmax(axis=1)]
     print(f"テスト用データでのレベルの正解率（番号の無い見出し）: ルール版 {(test['rule'] == test['y']).mean():.4f} → "
           f"AI版 {(ai == test['y']).mean():.4f}")
@@ -447,11 +521,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoints", default="", help="重みを checkpoints/<名前>/ に保存する（今の重みを上書きしない）")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("boundary", help="区切りの専門家")
+    p.add_argument("--model", choices=["mlp", "lgbm"], default="mlp", help="専門家の形（mlp: 多層パーセプトロン / lgbm: LightGBM）")
     p.add_argument("--hidden", type=int, default=64)
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--seed", type=int, default=0)
     p.set_defaults(func=cmd_boundary)
     p = sub.add_parser("labels", help="ラベルの専門家")
+    p.add_argument("--model", choices=["mlp", "lgbm"], default="mlp", help="専門家の形（mlp: 多層パーセプトロン / lgbm: LightGBM）")
     p.add_argument("--hidden", type=int, default=64)
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--verbose", action="store_true", help="エポックごとの損失を表示する")
@@ -459,10 +535,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--n-features", type=int, default=0, help="手がかりの先頭この数だけで学習する（0 なら全部）")
     p.set_defaults(func=cmd_labels)
     p = sub.add_parser("levels", help="見出しのレベルの専門家（番号の無い見出し）")
+    p.add_argument("--model", choices=["mlp", "lgbm"], default="mlp", help="専門家の形（mlp: 多層パーセプトロン / lgbm: LightGBM）")
     p.add_argument("--hidden", type=int, default=64)
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--seed", type=int, default=0)
     p.set_defaults(func=cmd_levels)
+    p = sub.add_parser("level-crf", help="見出しのレベルの CRF の見直し役（遷移を数え、λ を選ぶ）")
+    p.set_defaults(func=cmd_level_crf)
     p = sub.add_parser("inline", help="文中の数式の専門家")
     p.add_argument("--d-model", type=int, default=64)
     p.add_argument("--layers", type=int, default=2)

@@ -88,7 +88,8 @@ def run(dataset: Path, names: list[str]) -> dict:
         math_row = "  ".join(f"{k} {v:.3f}" for k, v in math.items() if v is not None)
         print(f"  {name:16} [数式を除く] {row}", flush=True)
         print(f"  {'':16} ラベル別 F1: {labels}")
-        print(f"  {'':16} [数式] {math_row}  （数式も入れた検出F1 {full_summary['f1']:.3f}・ラベル {full_summary['label_acc']:.3f}）")
+        print(f"  {'':16} [数式] {math_row}  （数式も入れた検出F1 {full_summary['f1']:.3f}・ラベル {full_summary['label_acc']:.3f}）"
+              f"  1ページ {seconds / max(1, pages) * 1000:.0f}ms")
     return results
 
 

@@ -18,6 +18,7 @@ import argparse
 import os
 import re
 import statistics
+from functools import lru_cache
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -132,8 +133,15 @@ BIG_SYMBOLS = set("∑∏∫∮√")
 EXTENSION_FONT = re.compile(r"CMEX|MathExtension", re.IGNORECASE)
 
 
+@lru_cache(maxsize=4096)
+def font_matches(pattern: re.Pattern, font: str) -> bool:
+    """書体の名前が pattern に当たるか。1文書に出てくる書体は数個なので、1回調べたら覚えておく（1文字ずつ正規表現を
+    走らせると、AI モードの時間の1割以上になっていた。FINDINGS.md 4.13）"""
+    return bool(pattern.search(font))
+
+
 def is_extension(font: str) -> bool:
-    return bool(EXTENSION_FONT.search(font))
+    return font_matches(EXTENSION_FONT, font)
 
 
 def is_big_symbol(c: str, font: str) -> bool:
@@ -205,13 +213,13 @@ def mark_char_kinds(lines: list[dict]) -> None:
     for line in lines:
         chars = line["chars"]
         for ch in chars:
-            ch["mono_char"] = pitch.get(ch["font"], bool(MONO_FONT.search(ch["font"])))
+            ch["mono_char"] = pitch[ch["font"]] if ch["font"] in pitch else font_matches(MONO_FONT, ch["font"])
         k = 0
         while k < len(chars):
             ch = chars[k]
             italic_letter = ch["flags"] & 2 and ch["c"].isascii() and ch["c"].isalpha() and not ch["mono_char"]
             if not italic_letter:
-                ch["math_char"] = not ch["mono_char"] and (bool(MATH_FONT.search(ch["font"])) or is_greek(ch["c"]))
+                ch["math_char"] = not ch["mono_char"] and (font_matches(MATH_FONT, ch["font"]) or is_greek(ch["c"]))
                 k += 1
                 continue
             end = k
@@ -219,7 +227,7 @@ def mark_char_kinds(lines: list[dict]) -> None:
                 end += 1
             short = end - k <= MATH_RUN
             for j in range(k, end):
-                chars[j]["math_char"] = short or bool(MATH_FONT.search(chars[j]["font"]))
+                chars[j]["math_char"] = short or font_matches(MATH_FONT, chars[j]["font"])
             k = end
         for ch in chars:
             ch["math_like_char"] = ch["math_char"] or (not ch["mono_char"] and ch["c"] in MATH_SYMBOLS)
@@ -227,17 +235,18 @@ def mark_char_kinds(lines: list[dict]) -> None:
 
 def is_mono(ch: dict) -> bool:
     """等幅の文字か。印（mark_char_kinds）が無い文字（学習データの古い記録など）は名前で決める"""
-    return ch.get("mono_char", bool(MONO_FONT.search(ch["font"])))
+    # ch.get(キー, 既定値) は、印があっても既定値（正規表現）を先に計算してしまうので、in で分ける
+    return ch["mono_char"] if "mono_char" in ch else font_matches(MONO_FONT, ch["font"])
 
 
 def is_math(ch: dict) -> bool:
     """数式の文字か（印が無ければ名前で決める）"""
-    return ch.get("math_char", bool(MATH_FONT.search(ch["font"])))
+    return ch["math_char"] if "math_char" in ch else font_matches(MATH_FONT, ch["font"])
 
 
 def is_math_like(ch: dict) -> bool:
     """数式の文字か数式の記号か（行が数式かを数えるとき）"""
-    return ch.get("math_like_char", bool(MATH_FONT.search(ch["font"])))
+    return ch["math_like_char"] if "math_like_char" in ch else font_matches(MATH_FONT, ch["font"])
 
 
 def page_lines(page: pymupdf.Page) -> list[dict]:
@@ -921,9 +930,9 @@ def char_decorations(ch: dict, gothic_is_bold: bool, underlines: list[tuple[floa
         return ()
     font = ch["font"]
     marks = []
-    if ch["flags"] & 16 or BOLD_FONT.search(font) or (gothic_is_bold and GOTHIC_FONT.search(font)):
+    if ch["flags"] & 16 or font_matches(BOLD_FONT, font) or (gothic_is_bold and font_matches(GOTHIC_FONT, font)):
         marks.append("bold")
-    if (ch["flags"] & 2 or ITALIC_FONT.search(font)) and not is_math(ch):
+    if (ch["flags"] & 2 or font_matches(ITALIC_FONT, font)) and not is_math(ch):
         marks.append("italic")
     cx = (ch["bbox"][0] + ch["bbox"][2]) / 2
     if any(x0 <= cx <= x1 and 0 < y - ch["baseline"] <= ch["size"] * UNDERLINE_MAX_DROP for x0, x1, y in underlines):
