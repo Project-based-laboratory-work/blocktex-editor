@@ -64,9 +64,13 @@ class Variant:
     only: dict[str, list[str]] = field(default_factory=dict)      # 属性 → 使ってよい値
     exclude: dict[str, list[str]] = field(default_factory=dict)   # 属性 → 使わない値
     content: str = "default"                                       # 中身の材料のパック（content.py）
+    # 見出しの並びの作り方。tree: 目次の木を先に作る（深くなるときは1段ずつ。約1割は崩れた文書）。
+    # random: 見出しごとにレベルをくじ引き（2026-11-29 より前の作り方。前のデータを作り直すとき）
+    outline: str = "tree"
 
 
 VARIANT_ATTRS = ("cls", "text_font", "mono_font", "ja_font", "list_label")
+OUTLINES = ("tree", "random")
 _ACTIVE: list = [Variant(), DEFAULT_CONTENT]   # 今作っている文書の Variant と材料（use_variant の中で入れ替える）
 
 
@@ -89,6 +93,8 @@ def add_variant_args(parser) -> None:
     parser.add_argument("--exclude", action="append", default=[], metavar="属性=値,値",
                         help="その属性はこの値を使わない（学習データから見た目を抜くとき）")
     parser.add_argument("--content", default="default", help="中身の材料のパック（default / alt / real。content.py）")
+    parser.add_argument("--outline", default="tree", choices=OUTLINES,
+                        help="見出しの並びの作り方（tree: 目次の木 / random: 前の作り方、見出しごとにくじ引き）")
 
 
 def variant_from_args(args) -> Variant:
@@ -101,7 +107,8 @@ def variant_from_args(args) -> Variant:
             out[attr] = values.split(",")
         return out
 
-    return Variant(only=parse(args.only), exclude=parse(args.exclude), content=args.content)
+    return Variant(only=parse(args.only), exclude=parse(args.exclude), content=args.content,
+                   outline=getattr(args, "outline", "tree"))
 
 
 def C() -> Content:
@@ -266,8 +273,10 @@ def reference_lead(rng: random.Random, lang: str) -> str:
                        f"Fig. {n} illustrates {rng.choice(C().words[lang]['nouns'])}."])
 
 
-def heading(rng: random.Random, style: Style, i: int) -> SourceBlock:
-    level = rng.choice([1, 1, 2, 2, 3])
+def heading(rng: random.Random, style: Style, i: int, level: int | None = None) -> SourceBlock:
+    """見出し。level を渡さなければ、くじ引きで決める（outline="random" の作り方）"""
+    if level is None:
+        level = rng.choice([1, 1, 2, 2, 3])
     title = rng.choice(C().words[style.lang]["headings"])
     s, e = mark(f"b{i}s"), mark(f"b{i}e")
     if level == 3 and rng.random() < 0.4:
@@ -438,27 +447,75 @@ def random_document(rng: random.Random, lang: str, variant: Variant | None = Non
         return _random_document(rng, lang)
 
 
+# 見出しの並び（outline="tree"）。本物のレポートの目次に近づける: section の下に subsection、その下に subsubsection。
+# 深くなるときは1段ずつ、浅くなるときは何段でも。見出しのすぐ後に、下の見出しが続くこともある
+SECTIONS = (2, 3)                    # section の数（この範囲から）
+SUBSECTIONS = [0, 1, 1, 2]           # 1つの section の下の subsection の数（ここから選ぶ）
+SUBSUBSECTIONS = [0, 0, 0, 1, 2]     # 1つの subsection の下の subsubsection の数
+IRREGULAR = 0.1                      # 崩れた文書の割合（学生のレポートでは実際にある。全部きれいだと崩れた文書に弱くなる）
+NO_BODY = 0.5                        # 次の見出しが深いとき、本文を挟まない割合（\section{実験} の直後に \subsection{方法}）
+
+
+def outline_levels(rng: random.Random) -> list[int]:
+    """見出しのレベルの並び（目次の木を上から読んだ順）。IRREGULAR の割合で崩す:
+    shift: 全部1段深い（subsection から始まる短いレポート）/ skip: 1か所だけ1段飛ばす（1 → 3）/ random: 前の作り方（くじ引き）"""
+    levels = []
+    for _ in range(rng.randint(*SECTIONS)):
+        levels.append(1)
+        for _ in range(rng.choice(SUBSECTIONS)):
+            levels.append(2)
+            levels += [3] * rng.choice(SUBSUBSECTIONS)
+    if rng.random() < IRREGULAR:
+        kind = rng.choice(["shift", "skip", "random"])
+        if kind == "shift":
+            levels = [min(3, level + 1) for level in levels]
+        elif kind == "skip":
+            twos = [k for k in range(1, len(levels)) if levels[k] == 2 and levels[k - 1] == 1]
+            if twos:
+                k = rng.choice(twos)
+                levels[k] = 3
+                for j in range(k + 1, len(levels)):   # 下の subsubsection は、そのまま 3（飛ばした見出しの続き）
+                    if levels[j] != 3:
+                        break
+        else:
+            levels = [rng.choice([1, 1, 2, 2, 3]) for _ in levels]
+    return levels
+
+
+def body_blocks(rng: random.Random, lang: str, start: int) -> list[SourceBlock]:
+    """見出しの後の本文のブロック1つ（段落・箇条書き・表・図・数式・コードのどれか）"""
+    r = rng.random()
+    if r < 0.5:
+        return [paragraph(rng, lang, start)]
+    if r < 0.65:
+        return [list_block(rng, lang, start)]
+    if r < 0.73:
+        return table_blocks(rng, lang, start)
+    if r < 0.8:
+        return figure_blocks(rng, lang, start)
+    if r < 0.9:
+        return [math_block(rng, start)]
+    return [code_block(rng, start)]
+
+
 def _random_document(rng: random.Random, lang: str) -> tuple[str, list[SourceBlock], Style]:
     style = random_style(rng, lang)
     blocks: list[SourceBlock] = []
     if rng.random() < 0.6:
         blocks += title_blocks(rng, lang, 0)
-    for _ in range(rng.randint(2, 5)):
-        blocks.append(heading(rng, style, len(blocks)))
-        for _ in range(rng.randint(1, 4)):
-            r = rng.random()
-            if r < 0.5:
-                blocks.append(paragraph(rng, lang, len(blocks)))
-            elif r < 0.65:
-                blocks.append(list_block(rng, lang, len(blocks)))
-            elif r < 0.73:
-                blocks += table_blocks(rng, lang, len(blocks))
-            elif r < 0.8:
-                blocks += figure_blocks(rng, lang, len(blocks))
-            elif r < 0.9:
-                blocks.append(math_block(rng, len(blocks)))
-            else:
-                blocks.append(code_block(rng, len(blocks)))
+    if _ACTIVE[0].outline == "random":   # 前の作り方（同じ種なら前と同じ文書）
+        for _ in range(rng.randint(2, 5)):
+            blocks.append(heading(rng, style, len(blocks)))
+            for _ in range(rng.randint(1, 4)):
+                blocks += body_blocks(rng, lang, len(blocks))
+    else:
+        levels = outline_levels(rng)
+        for k, level in enumerate(levels):
+            blocks.append(heading(rng, style, len(blocks), level))
+            deeper_next = k + 1 < len(levels) and levels[k + 1] > level
+            n = 0 if deeper_next and rng.random() < NO_BODY else rng.randint(1, 3)
+            for _ in range(n):
+                blocks += body_blocks(rng, lang, len(blocks))
     body = "\n\n".join(b.tex for b in blocks if b.tex)
     return preamble(style) + body + "\n\\end{document}\n", blocks, style
 

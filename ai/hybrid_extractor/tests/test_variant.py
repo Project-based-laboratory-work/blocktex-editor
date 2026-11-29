@@ -110,3 +110,36 @@ def test_without_math_drops_gt_math_and_overlapping_preds():
     p, g = without_math(pred, gt)
     assert [e.label for e in g.pages[0].elements] == ["paragraph"]
     assert [e.label for e in p.pages[0].elements] == ["math"]
+
+
+def test_tree_outline_goes_deeper_one_level_at_a_time(monkeypatch):
+    # 目次の木（outline="tree"）: 崩れた文書を作らなければ、レベル1 から始まり、深くなるときは1段ずつ
+    from hybrid_extractor import doc_gen
+
+    monkeypatch.setattr(doc_gen, "IRREGULAR", 0.0)
+    rng = random.Random(0)
+    for _ in range(300):
+        levels = doc_gen.outline_levels(rng)
+        assert levels[0] == 1
+        assert all(b <= a + 1 for a, b in zip(levels, levels[1:]))
+
+
+def test_tree_outline_sometimes_irregular():
+    # 約1割は崩れた文書（1段飛ばす・1段深い・くじ引き）
+    from hybrid_extractor.doc_gen import outline_levels
+
+    rng = random.Random(1)
+    odd = sum(1 for _ in range(2000)
+              if (lv := outline_levels(rng))[0] != 1 or any(b > a + 1 for a, b in zip(lv, lv[1:])))
+    assert 0.03 < odd / 2000 < 0.15
+
+
+def test_outline_arg_and_random_mode():
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).outline == "tree"
+    assert variant_from_args(parser.parse_args(["--outline", "random"])).outline == "random"
+    # random（前の作り方）と tree では、同じ種でも違う文書になる
+    a = random_document(random.Random(3), "en", Variant(outline="random"))[0]
+    b = random_document(random.Random(3), "en", Variant(outline="tree"))[0]
+    assert a != b
