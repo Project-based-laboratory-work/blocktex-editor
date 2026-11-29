@@ -10,7 +10,7 @@
 #   印には、コマンドが最後に書くファイルを使う（途中で止まると無いままになるので、次は作り直しになる）:
 #     build_dataset・make_eval_dataset → <出力先>/manifest.json
 #     train labels → <checkpoints>/labels/summary.json、levels → levels/level3.lgb、boundary → boundary.lgb、level-crf → levels/transitions.json
-#     generalization --out → その JSON
+#     generalization --out → その JSON（名前は実験ごとに変える。前の実験の JSON と同じ名前だと「済み」になる）
 #
 # WSL は、PC のスリープや窓を閉じたときに電源ごと止まることがある（nohup でも止まる。FINDINGS.md 5 節）。
 # 止まったら、同じスクリプトをもう一度動かせば、終わっていない段から続く。
@@ -27,7 +27,8 @@ step() {
   local name=$1 marker=$2
   shift 2
   if [ -e "$marker" ]; then
-    stamp "済み: $name（$marker がある）"
+    # 印の日時も出す（前の別の実験の同じ名前のファイルを、印と取り違えたときに気づけるように。印の名前は実験ごとに変える）
+    stamp "済み: $name（$marker がある。$(date -r "$marker" '+%m/%d %H:%M') に作られた）"
     return 0
   fi
   stamp "$name"

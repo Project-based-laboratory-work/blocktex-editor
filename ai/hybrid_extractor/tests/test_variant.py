@@ -173,3 +173,13 @@ def test_body_arg():
     add_variant_args(parser)
     assert variant_from_args(parser.parse_args([])).body == "natural"
     assert variant_from_args(parser.parse_args(["--body", "random"])).body == "random"
+
+
+def test_mix_body_uses_both_kinds():
+    # body="mix": 文書ごとに自然な本文と前の作り方の本文が混ざる（同じ種なら同じ文書）
+    from hybrid_extractor import doc_gen
+
+    texts = [random_document(random.Random(s), "en", Variant(body="mix"))[0] for s in range(40)]
+    natural = sum(any(intro in t for intro in doc_gen.INTRO["en"]) for t in texts)
+    assert 5 < natural < 35
+    assert texts[0] == random_document(random.Random(0), "en", Variant(body="mix"))[0]

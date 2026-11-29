@@ -20,7 +20,7 @@
 import io
 import random
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from PIL import Image, ImageDraw
 
@@ -70,12 +70,14 @@ class Variant:
     # 本文の作り方。natural: 本物のレポートに近づける（数式・コード・箇条書きの前に紹介の段落、数式の後に「ここで」の段落、
     # 見出しは文書の中で重ならない・最初と最後の section は決まった言葉、短い項目の箇条書き、列ごとにそろった表）。
     # random: 2026-11-29 より前の作り方（outline="random" と合わせると、前と同じ文書になる）
+    # mix: 文書ごとに natural か random を選ぶ（学習用。両方の形を見せる）
     body: str = "natural"
 
 
 VARIANT_ATTRS = ("cls", "text_font", "mono_font", "ja_font", "list_label")
 OUTLINES = ("tree", "random")
-BODIES = ("natural", "random")
+BODIES = ("natural", "random", "mix")
+MIX_NATURAL = 0.5   # body="mix" のとき、自然な本文にする文書の割合（残りは前の作り方の本文）
 _ACTIVE: list = [Variant(), DEFAULT_CONTENT]   # 今作っている文書の Variant と材料（use_variant の中で入れ替える）
 
 
@@ -101,7 +103,7 @@ def add_variant_args(parser) -> None:
     parser.add_argument("--outline", default="tree", choices=OUTLINES,
                         help="見出しの並びの作り方（tree: 目次の木 / random: 前の作り方、見出しごとにくじ引き）")
     parser.add_argument("--body", default="natural", choices=BODIES,
-                        help="本文の作り方（natural: 本物のレポートに近い並びと形 / random: 前の作り方）")
+                        help="本文の作り方（natural: 本物のレポートに近い並びと形 / random: 前の作り方 / mix: 文書ごとに半々）")
 
 
 def variant_from_args(args) -> Variant:
@@ -489,7 +491,12 @@ def code_block(rng: random.Random, i: int) -> SourceBlock:
 
 
 def random_document(rng: random.Random, lang: str, variant: Variant | None = None) -> tuple[str, list[SourceBlock], Style]:
-    """ランダムな文書の TeX、置いたブロックの一覧、見た目の設定を返す。variant で見た目を絞り、中身の材料を変えられる"""
+    """ランダムな文書の TeX、置いたブロックの一覧、見た目の設定を返す。variant で見た目を絞り、中身の材料を変えられる。
+    variant.body が "mix" なら、文書ごとに MIX_NATURAL の割合で自然な本文、残りは前の作り方の本文にする
+    （どちらかだけで学習すると、もう一方の形に弱くなった。FINDINGS.md 4.15）"""
+    variant = variant or Variant()
+    if variant.body == "mix":
+        variant = replace(variant, body="natural" if rng.random() < MIX_NATURAL else "random")
     with use_variant(variant):
         return _random_document(rng, lang)
 
