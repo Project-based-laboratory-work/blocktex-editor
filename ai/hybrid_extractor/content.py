@@ -29,7 +29,7 @@ RAW_DIR = CONTENT_DIR / "raw"
 @dataclass(frozen=True)
 class Content:
     name: str
-    words: dict                      # 言語 → {"nouns", "verbs", "ends", "headings", "authors", "captions", "leads", "sep"}
+    words: dict                      # 言語 → {"nouns", "verbs", "ends", "headings", "opening", "closing", "authors", "captions", "leads", "sep"}
     cell_words: dict                 # 言語 → 表の見出しの語
     math_parts: list[str]            # 別行立ての数式の部品（いくつかを + でつなぐ）
     inline_parts: list[str]          # 段落の中の文中の数式
@@ -52,6 +52,8 @@ DEFAULT = Content(
             "verbs": ["を調べた", "を集めた", "を比べた", "をまとめた", "を見直した", "を記録した", "を計算した", "を予測した"],
             "ends": ["。", "。", "。", "ことが分かった。", "必要がある。", "と考えられる。"],
             "headings": ["背景", "目的", "準備", "手順", "観察", "考察", "まとめ", "課題", "方法", "結果の整理", "今後の予定", "参考"],
+            "opening": ["背景", "目的"],                      # 最初の section の見出し（headings の中から）
+            "closing": ["まとめ", "今後の予定", "課題"],      # 最後の section の見出し
             "authors": ["鈴木一郎", "高橋花子", "田中次郎", "伊藤美咲"],
             "captions": ["の変化", "の比較", "の一覧", "の分布", "の流れ"],
             "leads": ["注意", "補足", "例", "ポイント"],
@@ -64,6 +66,8 @@ DEFAULT = Content(
             "ends": [".", ".", ".", " in most cases.", " over time.", " as expected."],
             "headings": ["Background", "Goals", "Setup", "Procedure", "Observations", "Analysis", "Summary",
                          "Open Problems", "Approach", "Findings", "Next Steps", "Notes"],
+            "opening": ["Background", "Goals"],
+            "closing": ["Summary", "Next Steps", "Open Problems"],
             "authors": ["Ken Suzuki", "Mary Brown", "John Lee", "Emma Davis"],
             "captions": [" over time", " by region", " in detail", " at a glance", " per step"],
             "leads": ["Note.", "Remark.", "Example.", "Tip."],
@@ -95,6 +99,8 @@ ALT = Content(
             "ends": ["。", "。", "ことを確認した。", "ためである。", "と推察される。", "ことが示された。"],
             "headings": ["はじめに", "実験方法", "実験装置", "実験結果", "考察", "結論", "関連研究", "理論", "評価方法",
                          "謝辞", "付録", "問題設定", "提案手法", "結果と考察"],
+            "opening": ["はじめに", "理論"],
+            "closing": ["結論", "考察"],
             "authors": ["山本健太", "中村結衣", "小林大輝", "加藤沙織"],
             "captions": ["の測定結果", "の構成図", "の推移", "と誤差の関係", "の実験条件"],
             "leads": ["定義", "備考", "手順", "仮定"],
@@ -108,6 +114,8 @@ ALT = Content(
             "ends": [".", ".", " in all trials.", " under these conditions.", " within the error.", " for large inputs."],
             "headings": ["Introduction", "Method", "Experimental Setup", "Results", "Discussion", "Conclusion",
                          "Related Work", "Theory", "Evaluation", "Acknowledgments", "Appendix", "Problem Statement"],
+            "opening": ["Introduction", "Problem Statement"],
+            "closing": ["Conclusion", "Discussion"],
             "authors": ["Kenta Yamamoto", "Yui Nakamura", "Daiki Kobayashi", "Saori Kato"],
             "captions": [" measured at each step", " and its error", " under load", " for all samples", " in the setup"],
             "leads": ["Definition.", "Assumption.", "Procedure.", "Caution."],
@@ -162,6 +170,8 @@ WIDE_EXTRA_WORDS = {
         "ends": ["ようだ。", "場合がある。", "とよい。", "ことにした。"],
         "headings": ["概要", "動機", "調査の方法", "調査結果", "分析", "議論", "先行事例", "準備したもの", "作業の流れ", "振り返り",
                      "改善点", "感想", "用語", "前提", "条件", "制約", "発展", "補遺", "資料", "質疑"],
+        "opening": ["概要", "動機"],
+        "closing": ["振り返り", "感想", "改善点"],
         "captions": ["の内訳", "の割合", "の時間変化", "の例", "の地図", "の手順", "の集計"],
         "leads": ["留意点", "参考", "メモ", "要点"],
         "authors": ["佐々木優", "山口翔太", "松本彩", "井上拓海"],
@@ -175,6 +185,8 @@ WIDE_EXTRA_WORDS = {
         "headings": ["Overview", "Motivation", "Data Collection", "Case Study", "Lessons Learned", "Limitations",
                      "Future Work", "Glossary", "Preliminaries", "Implementation Notes", "Reflections", "Timeline",
                      "Resources", "FAQ"],
+        "opening": ["Overview", "Motivation"],
+        "closing": ["Reflections", "Future Work", "Lessons Learned"],
         "captions": [" by category", " per month", " as a map", " in summary", " step by step"],
         "leads": ["Hint.", "Memo.", "Key point.", "Reminder."],
         "authors": ["Sora Inoue", "Lisa Green", "Tom White", "Hana Mori"],

@@ -1,6 +1,7 @@
 """見た目の制限（doc_gen.Variant）と中身の材料のパック（content.py）のテスト。コンパイルはしない"""
 import argparse
 import random
+import re
 
 import pytest
 
@@ -143,3 +144,32 @@ def test_outline_arg_and_random_mode():
     a = random_document(random.Random(3), "en", Variant(outline="random"))[0]
     b = random_document(random.Random(3), "en", Variant(outline="tree"))[0]
     assert a != b
+
+
+def _kinds(blocks):
+    """キャプションを除いたブロックの種類の並び（表・図は kind、それ以外は label）"""
+    return [b.kind if b.kind != "text" else b.label for b in blocks if b.label != "caption"]
+
+
+def test_natural_body_looks_like_a_report():
+    # 本文の作り方 natural: 同じ種類の段落でないブロックは続かない・見出しは文書の中で重ならない・
+    # 段落でないブロックの前は、たいてい段落
+    before_para = total = 0
+    for seed in range(60):
+        _, blocks, _ = random_document(random.Random(seed), "ja")
+        kinds = _kinds(blocks)
+        for a, b in zip(kinds, kinds[1:]):
+            assert not (a == b and a in ("list", "math", "code", "table", "figure"))
+            if b in ("list", "math", "code", "table", "figure"):
+                total += 1
+                before_para += a == "paragraph"
+        titles = [re.sub(r"\\mk\{[^}]*\}", "", b.tex).split("{", 1)[-1] for b in blocks if b.label == "heading"]
+        assert len(titles) == len(set(titles))
+    assert before_para / total > 0.6
+
+
+def test_body_arg():
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).body == "natural"
+    assert variant_from_args(parser.parse_args(["--body", "random"])).body == "random"

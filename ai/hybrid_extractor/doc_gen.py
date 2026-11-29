@@ -67,10 +67,15 @@ class Variant:
     # 見出しの並びの作り方。tree: 目次の木を先に作る（深くなるときは1段ずつ。約1割は崩れた文書）。
     # random: 見出しごとにレベルをくじ引き（2026-11-29 より前の作り方。前のデータを作り直すとき）
     outline: str = "tree"
+    # 本文の作り方。natural: 本物のレポートに近づける（数式・コード・箇条書きの前に紹介の段落、数式の後に「ここで」の段落、
+    # 見出しは文書の中で重ならない・最初と最後の section は決まった言葉、短い項目の箇条書き、列ごとにそろった表）。
+    # random: 2026-11-29 より前の作り方（outline="random" と合わせると、前と同じ文書になる）
+    body: str = "natural"
 
 
 VARIANT_ATTRS = ("cls", "text_font", "mono_font", "ja_font", "list_label")
 OUTLINES = ("tree", "random")
+BODIES = ("natural", "random")
 _ACTIVE: list = [Variant(), DEFAULT_CONTENT]   # 今作っている文書の Variant と材料（use_variant の中で入れ替える）
 
 
@@ -95,6 +100,8 @@ def add_variant_args(parser) -> None:
     parser.add_argument("--content", default="default", help="中身の材料のパック（default / alt / real。content.py）")
     parser.add_argument("--outline", default="tree", choices=OUTLINES,
                         help="見出しの並びの作り方（tree: 目次の木 / random: 前の作り方、見出しごとにくじ引き）")
+    parser.add_argument("--body", default="natural", choices=BODIES,
+                        help="本文の作り方（natural: 本物のレポートに近い並びと形 / random: 前の作り方）")
 
 
 def variant_from_args(args) -> Variant:
@@ -108,7 +115,7 @@ def variant_from_args(args) -> Variant:
         return out
 
     return Variant(only=parse(args.only), exclude=parse(args.exclude), content=args.content,
-                   outline=getattr(args, "outline", "tree"))
+                   outline=getattr(args, "outline", "tree"), body=getattr(args, "body", "natural"))
 
 
 def C() -> Content:
@@ -246,8 +253,26 @@ def decorate(rng: random.Random, text: str, lang: str) -> str:
     return text.replace(word, f"{command}{{{word}}}", 1) if word in text else text
 
 
-def paragraph(rng: random.Random, lang: str, i: int) -> SourceBlock:
+def natural() -> bool:
+    """本文を本物のレポートに近い作り方にするか（Variant.body）"""
+    return _ACTIVE[0].body == "natural"
+
+
+# 数式・コード・箇条書き・表・図を紹介する文（段落の最後に足す）と、数式の後の段落の書き出し。どの材料のパックでも使う言い回し
+INTRO = {"ja": ["次に示す。", "以下のようになる。", "結果は次のとおりである。", "手順は次のとおりである。", "これを以下に示す。"],
+         "en": ["This is shown below.", "It is given as follows.", "The steps are listed below.",
+                "We summarize them below.", "The result is as follows."]}
+AFTER_MATH = {"ja": ["ここで、", "ただし、", "この式から、"], "en": ["Here, ", "where ", "From this, "]}
+
+
+def paragraph(rng: random.Random, lang: str, i: int, intro: bool = False, lead: str = "") -> SourceBlock:
+    """段落。intro: 最後に次のブロックを紹介する文を足す。lead: 書き出し（数式の後の「ここで、」など）"""
     text = decorate(rng, sentences(rng, lang, rng.randint(1, 6), math_rate=0.2), lang)
+    if intro:
+        text = text + C().words[lang]["sep"] + rng.choice(INTRO[lang])
+    if lead:
+        text = lead + (text if lang == "ja" else text[0].lower() + text[1:])
+        return SourceBlock(i, "paragraph", None, f"{mark(f'b{i}s')}{text}{mark(f'b{i}e')}")
     prefix = ""
     r = rng.random()
     if r < 0.15:
@@ -273,11 +298,12 @@ def reference_lead(rng: random.Random, lang: str) -> str:
                        f"Fig. {n} illustrates {rng.choice(C().words[lang]['nouns'])}."])
 
 
-def heading(rng: random.Random, style: Style, i: int, level: int | None = None) -> SourceBlock:
-    """見出し。level を渡さなければ、くじ引きで決める（outline="random" の作り方）"""
+def heading(rng: random.Random, style: Style, i: int, level: int | None = None, title: str | None = None) -> SourceBlock:
+    """見出し。level を渡さなければ、くじ引きで決める（outline="random" の作り方）。title を渡さなければ見出しの言葉から選ぶ"""
     if level is None:
         level = rng.choice([1, 1, 2, 2, 3])
-    title = rng.choice(C().words[style.lang]["headings"])
+    if title is None:
+        title = rng.choice(C().words[style.lang]["headings"])
     s, e = mark(f"b{i}s"), mark(f"b{i}e")
     if level == 3 and rng.random() < 0.4:
         # 本文と同じ大きさの、太字の1行だけの見出し（番号も無い）
@@ -286,9 +312,22 @@ def heading(rng: random.Random, style: Style, i: int, level: int | None = None) 
     return SourceBlock(i, "heading", level, rf"\{command}{{{s}{title}{e}}}")
 
 
+def short_item(rng: random.Random, lang: str) -> str:
+    """箇条書きの短い項目（文ではない。句点も付けない）"""
+    nouns = C().words[lang]["nouns"]
+    if lang == "ja":
+        return rng.choice([rng.choice(nouns), rng.choice(nouns) + "の" + rng.choice(nouns), rng.choice(nouns) + "と" + rng.choice(nouns)])
+    word = rng.choice(nouns).removeprefix("the ")
+    phrase = rng.choice([word, f"{word} and {rng.choice(nouns).removeprefix('the ')}", f"{word} of {rng.choice(nouns)}"])
+    return phrase[0].upper() + phrase[1:]
+
+
 def list_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
     env = rng.choice(["itemize", "itemize", "enumerate", "description"])
-    items = [decorate(rng, sentences(rng, lang, rng.randint(1, 2)), lang) for _ in range(rng.randint(2, 5))]
+    if natural() and rng.random() < 0.5:
+        items = [short_item(rng, lang) for _ in range(rng.randint(2, 6))]   # 名詞だけの短い項目（本物の箇条書きに多い）
+    else:
+        items = [decorate(rng, sentences(rng, lang, rng.randint(1, 2)), lang) for _ in range(rng.randint(2, 5))]
     if env == "description":
         terms = rng.sample(C().words[lang]["leads"] + C().words[lang]["headings"], len(items))
         lines = [rf"\item[{t}] {item}" for t, item in zip(terms, items)]
@@ -343,7 +382,15 @@ def table_blocks(rng: random.Random, lang: str, i: int) -> list[SourceBlock]:
     cols, rows = rng.randint(2, 5), rng.randint(2, 6)
     style = rng.choice(["grid", "booktabs", "hline", "none"])
     header = rng.sample(C().cell_words[lang], cols)
-    body = [[f"{rng.uniform(0, 500):.{rng.choice([0, 1, 2])}f}" for _ in range(cols)] for _ in range(rows)]
+    if natural():
+        digits = [rng.choice([0, 1, 2]) for _ in range(cols)]          # 同じ列は同じ桁
+        scale = [rng.choice([1, 10, 100, 1000]) for _ in range(cols)]   # 列ごとの大きさ
+        labels = rng.random() < 0.6                                     # 1列目は項目名（行の名前）
+        pool = C().cell_words[lang] + C().words[lang]["leads"]
+        body = [[(rng.choice(pool) if labels and c == 0 else f"{rng.uniform(0, scale[c]):.{digits[c]}f}") for c in range(cols)]
+                for _ in range(rows)]
+    else:
+        body = [[f"{rng.uniform(0, 500):.{rng.choice([0, 1, 2])}f}" for _ in range(cols)] for _ in range(rows)]
     rule = "|" if style == "grid" else ""
     spec = rule + rule.join(rng.choice("lcr") for _ in range(cols)) + rule
     top, mid, bottom = {"grid": (r"\hline",) * 3, "hline": (r"\hline",) * 3,
@@ -501,8 +548,10 @@ def body_blocks(rng: random.Random, lang: str, start: int) -> list[SourceBlock]:
 def _random_document(rng: random.Random, lang: str) -> tuple[str, list[SourceBlock], Style]:
     style = random_style(rng, lang)
     blocks: list[SourceBlock] = []
-    if rng.random() < 0.6:
+    if rng.random() < (0.8 if natural() else 0.6):   # レポートにはたいていタイトルがある
         blocks += title_blocks(rng, lang, 0)
+    if natural():
+        return _natural_document(rng, lang, style, blocks)
     if _ACTIVE[0].outline == "random":   # 前の作り方（同じ種なら前と同じ文書）
         for _ in range(rng.randint(2, 5)):
             blocks.append(heading(rng, style, len(blocks)))
@@ -516,6 +565,75 @@ def _random_document(rng: random.Random, lang: str) -> tuple[str, list[SourceBlo
             n = 0 if deeper_next and rng.random() < NO_BODY else rng.randint(1, 3)
             for _ in range(n):
                 blocks += body_blocks(rng, lang, len(blocks))
+    body = "\n\n".join(b.tex for b in blocks if b.tex)
+    return preamble(style) + body + "\n\\end{document}\n", blocks, style
+
+
+def heading_titles(rng: random.Random, lang: str, levels: list[int]) -> list[str]:
+    """見出しの言葉。文書の中で重ならない（足りなければ重なってよい）。最初と最後の section は、ふつう決まった言葉
+    （「はじめに」「まとめ」など。材料のパックの opening・closing）"""
+    w = C().words[lang]
+    pool = list(w["headings"])
+    rng.shuffle(pool)
+    tops = [k for k, level in enumerate(levels) if level == 1]
+    fixed = {}
+    if tops and w.get("opening") and rng.random() < 0.7:
+        fixed[tops[0]] = rng.choice(w["opening"])
+    if len(tops) > 1 and w.get("closing") and rng.random() < 0.7:
+        fixed[tops[-1]] = rng.choice(w["closing"])
+    rest = [t for t in pool if t not in fixed.values()]
+    titles = []
+    for k in range(len(levels)):
+        if k in fixed:
+            titles.append(fixed[k])
+        else:
+            titles.append(rest.pop() if rest else rng.choice(w["headings"]))
+    return titles
+
+
+def section_body(rng: random.Random, lang: str, n: int, start: int) -> list[SourceBlock]:
+    """1つの見出しの後の本文（ブロック n 個くらい）。本物のレポートの並び:
+    - 段落でないブロック（数式・コード・箇条書き・表・図）の前には、たいてい紹介の段落（「次に示す。」）
+    - 同じ種類の段落でないブロックは続けない（箇条書きが2つ並ぶ、など）
+    - 数式の後は、ときどき「ここで、」で始まる段落"""
+    out: list[SourceBlock] = []
+    while len([b for b in out if b.label != "caption"]) < n:
+        new = body_blocks(rng, lang, start + len(out))
+        kind = new[0].kind if new[0].kind != "text" else new[0].label
+        if new[0].label == "caption":
+            kind = new[1].kind
+        prev = None
+        for b in reversed(out):
+            if b.label != "caption":
+                prev = b.kind if b.kind != "text" else b.label
+                break
+        if kind != "paragraph" and kind == prev:
+            continue   # 同じ種類が続く → 引き直す
+        if kind != "paragraph" and prev != "paragraph" and rng.random() < 0.7:
+            out.append(paragraph(rng, lang, start + len(out), intro=True))
+            new = body_blocks_again(rng, lang, start + len(out), kind)
+        out += new
+        if kind == "math" and rng.random() < 0.4:
+            out.append(paragraph(rng, lang, start + len(out), lead=rng.choice(AFTER_MATH[lang])))
+    return out
+
+
+def body_blocks_again(rng: random.Random, lang: str, start: int, kind: str) -> list[SourceBlock]:
+    """紹介の段落を前に入れたので、番号を付け直して同じ種類のブロックを作り直す"""
+    return {"list": lambda: [list_block(rng, lang, start)], "table": lambda: table_blocks(rng, lang, start),
+            "figure": lambda: figure_blocks(rng, lang, start), "math": lambda: [math_block(rng, start)],
+            "code": lambda: [code_block(rng, start)]}[kind]()
+
+
+def _natural_document(rng: random.Random, lang: str, style: Style, blocks: list[SourceBlock]):
+    levels = outline_levels(rng) if _ACTIVE[0].outline == "tree" else [rng.choice([1, 1, 2, 2, 3]) for _ in range(rng.randint(2, 5))]
+    titles = heading_titles(rng, lang, levels)
+    for k, level in enumerate(levels):
+        blocks.append(heading(rng, style, len(blocks), level, titles[k]))
+        deeper_next = k + 1 < len(levels) and levels[k + 1] > level
+        n = 0 if deeper_next and rng.random() < NO_BODY else rng.randint(1, 3)
+        if n:
+            blocks += section_body(rng, lang, n, len(blocks))
     body = "\n\n".join(b.tex for b in blocks if b.tex)
     return preamble(style) + body + "\n\\end{document}\n", blocks, style
 
