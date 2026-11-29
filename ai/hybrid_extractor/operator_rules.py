@@ -23,6 +23,7 @@
 """
 
 import argparse
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,8 +87,9 @@ def choose_experts(block: Block) -> list[Expert]:
     return chosen
 
 
-def decide_block(block: Block, info: DocInfo, experts: list[Expert] | None = None) -> Decision:
-    """専門家に聞いて、一番自信のある答えを採る。誰も THRESHOLD に届かなければ段落。
+def decide_block(block: Block, info: DocInfo, experts: list[Expert] | None = None,
+                 threshold: float = THRESHOLD) -> Decision:
+    """専門家に聞いて、一番自信のある答えを採る。誰も threshold に届かなければ段落。
     experts を渡さなければ、ルールの専門家（LABEL_EXPERTS）のうち、手がかりで選んだ人だけに聞く"""
     asked = choose_experts(block) if experts is None else experts
     opinions = {expert.name: expert.judge(block, info) for expert in asked}
@@ -95,7 +97,7 @@ def decide_block(block: Block, info: DocInfo, experts: list[Expert] | None = Non
     for name, confidence in opinions.items():  # 同じ自信なら先に聞いた専門家
         if confidence > best:
             best_name, best = name, confidence
-    if best_name is not None and best >= THRESHOLD:
+    if best_name is not None and best >= threshold:
         label = next(e.label for e in asked if e.name == best_name)
         return Decision(label, best_name, opinions)
     return Decision("paragraph", "default", opinions)
@@ -153,7 +155,8 @@ def precompute(experts: list[Expert], info: DocInfo) -> list[Expert]:
     return out
 
 
-def decide_pages_ai(pages: list[PageBlocks], experts: list[Expert]) -> list[list[tuple[Block, Decision]]]:
+def decide_pages_ai(pages: list[PageBlocks], experts: list[Expert],
+                    threshold: float = THRESHOLD) -> list[list[tuple[Block, Decision]]]:
     """AI モードの決め方（train.operator_decide と同じ順番）:
     表・図の領域 → そのまま、1ページ目のタイトル部分 → ルール、それ以外 → AI の専門家全員に聞く"""
     info = DocInfo(body_size(pages), body_font(pages), block_feature_map(pages))
@@ -169,7 +172,7 @@ def decide_pages_ai(pages: list[PageBlocks], experts: list[Expert]) -> list[list
             elif i in titles:
                 decision = Decision(titles[i], "title_rule", {})
             else:
-                decision = decide_block(b, info, experts)
+                decision = decide_block(b, info, experts, threshold)
             items.append((b, decision))
         result.append(items)
     return result
@@ -224,6 +227,16 @@ def predict(pdf_path: str, continues: Continues = rule_continues, math: str = "r
     return to_labeled_ir(pages, labeled, os.path.basename(pdf_path), NAME)
 
 
+def label_threshold(directory: Path) -> float:
+    """AI のラベルの専門家の「これ未満なら段落」のしきい値。重みのフォルダに operator.json（{"threshold": 0.0}）があればその値、
+    無ければ THRESHOLD（0.5）。0 にすると、いつも一番自信のある専門家を選ぶ（段落の専門家がいるので、段落の逃げ道は要らない。
+    箇条書きの取りこぼしが減る。FINDINGS.md 4.16）"""
+    path = directory / "operator.json"
+    if path.exists():
+        return float(json.loads(path.read_text(encoding="utf-8"))["threshold"])
+    return THRESHOLD
+
+
 def predict_ai(pdf_path: str, math: str = "rule", math_checkpoint: str | None = None,
                inline_finder: str = "auto", checkpoints: str | None = None) -> IRDocument:
     """PDF → ラベル付きIR（AI モード）。区切り・ラベル・文中の数式の専門家を、学習した AI にする。
@@ -238,7 +251,7 @@ def predict_ai(pdf_path: str, math: str = "rule", math_checkpoint: str | None = 
         inline_finder = "ai" if inline_path.exists() else "rule"
 
     pages = extract_blocks(pdf_path, boundary_expert(expert_path(base / "boundary")))   # .lgb（LightGBM）があればそちら
-    decided = decide_pages_ai(pages, label_experts(base / "labels"))
+    decided = decide_pages_ai(pages, label_experts(base / "labels"), label_threshold(base / "labels"))
     fix_code(decided)
     reader = make_reader(math, math_checkpoint)
     if reader is not None:

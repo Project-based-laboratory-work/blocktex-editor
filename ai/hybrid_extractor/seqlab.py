@@ -370,12 +370,18 @@ def train_reviewer(oof: np.ndarray, train: dict, val_probs: np.ndarray, val: dic
     return model
 
 
-def reviewer_decode(model: ProbReviewer, probs: np.ndarray, data: dict, states: list[str]) -> np.ndarray:
+BIASES = [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0]   # 段落の点数に足す値の候補（検証用データで選ぶ）
+
+
+def reviewer_decode(model: ProbReviewer, probs: np.ndarray, data: dict, states: list[str], bias: float = 0.0) -> np.ndarray:
+    """bias: 段落の放出の点数に足す（段落寄りにする。学習する見直し役は箇条書きと言いすぎるので、それを戻す）"""
     allowed = allowed_mask(data, states)
+    para = states.index("paragraph")
     out = np.empty(len(data["labels"]), dtype=object)
     with torch.no_grad():
         for span in data["spans"]:
             emit = model.lin(review_inputs(probs, data, span)).numpy()
+            emit[:, para] += bias
             emit[~allowed[span]] = NEG
             out[span] = [states[s] for s in model.crf.decode(emit)]
     return out.astype(str)
@@ -498,6 +504,14 @@ def run(tests: list[str], only: set[str] | None) -> dict:
                 ms.append(m)
             runs.append(per)
         report("+crf_learn", runs, ms_batch + statistics.mean(ms))
+        # 段落寄りにした CRF（段落の点数に b を足す。b は種ごとに検証用データで選ぶ）
+        runs, chosen = [], []
+        for seed in SEEDS:
+            reviewer = train_reviewer(oof, train, probs[VAL], val, states, seed)
+            b = max(BIASES, key=lambda g: float((reviewer_decode(reviewer, probs[VAL], val, states, g) == val["labels"]).mean()))
+            chosen.append(b)
+            runs.append({t: scores(reviewer_decode(reviewer, probs[t], data[t], states, b), data[t]) for t in tests})
+        report(f"+crf_learn+段落寄り(b={chosen})", runs, ms_batch + statistics.mean(ms))
     if want("stack"):
         index_t = {t: i for i, t in enumerate(LABEL_TARGETS)}
         xs = stack_features(oof, train)
@@ -505,16 +519,23 @@ def run(tests: list[str], only: set[str] | None) -> dict:
         stack = train_lgb(np.concatenate([train["x"], xs], 1), np.array([index_t.get(l, 0) for l in train["labels"]]),
                           np.concatenate([val["x"], xv], 1), np.array([index_t.get(l, 0) for l in val["labels"]]),
                           {"objective": "multiclass", "num_class": len(LABEL_TARGETS)})
+        para = LABEL_TARGETS.index("paragraph")
+
+        def stack_pick(d: dict, p_in: np.ndarray, b: float) -> np.ndarray:
+            p = np.log(np.clip(stack.predict(np.concatenate([d["x"], stack_features(p_in, d)], 1),
+                                             num_iteration=stack.best_iteration), 1e-9, 1))
+            p[:, para] += b
+            return np.array([f if f is not None else LABEL_TARGETS[int(p[k].argmax())] for k, f in enumerate(fixed_labels(d))])
+
         per, ms = {}, []
         for t in tests:
-            def go(d, t=t):
-                p = stack.predict(np.concatenate([d["x"], stack_features(probs[t], d)], 1), num_iteration=stack.best_iteration)
-                return np.array([f if f is not None else LABEL_TARGETS[int(p[k].argmax())]
-                                 for k, f in enumerate(fixed_labels(d))])
-            pred, m = timed(go, data[t])
+            pred, m = timed(lambda d, t=t: stack_pick(d, probs[t], 0.0), data[t])
             per[t] = scores(pred, data[t])
             ms.append(m)
         report("+stack", [per], ms_batch + statistics.mean(ms))
+        b = max([-1.0, -0.5, *BIASES], key=lambda g: float((stack_pick(val, probs[VAL], g) == val["labels"]).mean()))
+        report(f"+stack+段落寄り(b={b})", [{t: scores(stack_pick(data[t], probs[t], b), data[t]) for t in tests}],
+               ms_batch + statistics.mean(ms))
 
     # ---- モデルとして ----
     if want("lgbm_multi"):
@@ -558,12 +579,16 @@ def run(tests: list[str], only: set[str] | None) -> dict:
 
 
 def main(argv: list[str] | None = None) -> None:
+    global TRAIN, VAL
     parser = argparse.ArgumentParser(description="並びで決める手法と学習の工夫の比較")
+    parser.add_argument("--train", default=TRAIN, help="学習用データの名前（data/ の中）")
+    parser.add_argument("--val", default=VAL)
     parser.add_argument("--tests", nargs="+", default=TESTS)
     parser.add_argument("--only", nargs="+", help="この名前の手法だけ（lgbm_ovr と +crf_count はいつも出す）")
     parser.add_argument("--out", default=str(DATA / "seqlab_result.json"))
     args = parser.parse_args(argv)
     torch.set_num_threads(4)
+    TRAIN, VAL = args.train, args.val
     out = run(args.tests, set(args.only) if args.only else None)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
