@@ -91,9 +91,17 @@ def mlp_prob(model: MLP, std, features: list[float]) -> float:
 
 def boundary_expert(path: Path = CHECKPOINTS / "boundary.pt") -> Continues:
     """「今のブロック（group）」に、次の行（row）が続く自信を返す関数。
-    ブロックの1行目・最後の行・次の行の記録と、ページの記録から特徴を作る（train.boundary_examples と同じ）"""
-    prob, config = load_expert(path)
-    n_in = config.get("n_in")       # 無い古い重みは全部渡す（[:None] は全部）
+    ブロックの1行目・最後の行・次の行の記録と、ページの記録から特徴を作る（train.boundary_examples と同じ）。
+    同じフォルダに boundary.ensemble.json（{"members": ["../hard2/boundary.lgb", ...]}。フォルダからの相対）があれば、
+    その重みの自信とも平均する（アンサンブル。FINDINGS.md 4.27）"""
+    files = [path]
+    extra = path.parent / "boundary.ensemble.json"
+    if extra.exists():
+        files += [(path.parent / m).resolve() for m in json.loads(extra.read_text(encoding="utf-8"))["members"]]
+    parts = []
+    for file in files:
+        prob, config = load_expert(file)
+        parts.append((prob, config.get("n_in")))   # n_in の無い古い重みは全部渡す（[:None] は全部）
     records: dict[int, dict] = {}   # 同じ行の記録は作り直さない（行の id → 記録）
     contexts: dict[int, dict] = {}
 
@@ -109,7 +117,8 @@ def boundary_expert(path: Path = CHECKPOINTS / "boundary.pt") -> Continues:
             return records[id(r)]
 
         # 手がかりは後ろに足していくので、前に学習した重みには、学習したときの数（n_in）だけ先頭から渡す
-        return prob(pair_features(rec(group[0]), rec(group[-1]), rec(row), contexts[id(ctx)])[:n_in])
+        features = pair_features(rec(group[0]), rec(group[-1]), rec(row), contexts[id(ctx)])
+        return sum(prob(features[:n_in]) for prob, n_in in parts) / len(parts)
 
     return continues
 
@@ -117,23 +126,48 @@ def boundary_expert(path: Path = CHECKPOINTS / "boundary.pt") -> Continues:
 # ---- ラベルの専門家 ----
 
 
+def platt(p, a: float, b: float):
+    """自信 p の目盛り合わせ sigmoid(a·logit(p) + b)。a=1, b=0 なら p のまま"""
+    if a == 1.0 and b == 0.0:
+        return p
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return 1 / (1 + np.exp(-(a * np.log(p / (1 - p)) + b)))
+
+
 def label_experts(directory: Path = CHECKPOINTS / "labels") -> list[Expert]:
     """ラベルごとの専門家。特徴はオペレータが前もって文書全体で作り、DocInfo.features に入れておく
-    （前後のブロックや、文書の本文の文字サイズを見るため）"""
+    （前後のブロックや、文書の本文の文字サイズを見るため）。
+    directory に ensemble.json（{"members": ["../../hard2/labels", ...]}。directory からの相対）があれば、
+    同じラベルの専門家をそのフォルダからも読み、自信を平均する（アンサンブル。FINDINGS.md 4.24）。
+    calibration.json（{ラベル: [a, b]}）があれば、平均した自信 p を sigmoid(a·logit(p) + b) に直す（目盛り合わせ。calibrate.py、4.25）"""
+    calibration = {}
+    if (directory / "calibration.json").exists():
+        calibration = json.loads((directory / "calibration.json").read_text(encoding="utf-8"))
+    members = [directory]
+    if (directory / "ensemble.json").exists():
+        extra = json.loads((directory / "ensemble.json").read_text(encoding="utf-8"))["members"]
+        members += [(directory / m).resolve() for m in extra]
     experts = []
-    names = sorted({p.with_suffix("") for p in [*directory.glob("*.pt"), *directory.glob("*.lgb")]})
-    for stem in names:
-        prob, config = load_expert(expert_path(stem))
-        many, _ = load_expert_many(expert_path(stem))
+    names = sorted({p.with_suffix("").name for p in [*directory.glob("*.pt"), *directory.glob("*.lgb")]})
+    for name in names:
+        parts = []
+        for folder in members:
+            prob, config = load_expert(expert_path(folder / name))
+            many, _ = load_expert_many(expert_path(folder / name))
+            parts.append((prob, many, config["n_in"]))
+        label = config["label"]
+        a, b = calibration.get(label, (1.0, 0.0))
 
         # 特徴は後ろに足していくので、前に学習した重みには、学習したときの数（n_in）だけ先頭から渡す
-        def judge(block: Block, info, prob=prob, n_in=config["n_in"]) -> float:
-            return prob(info.features[id(block)][:n_in])
+        def judge(block: Block, info, parts=parts) -> float:
+            features = info.features[id(block)]
+            return float(platt(sum(prob(features[:n_in]) for prob, _, n_in in parts) / len(parts), a, b))
 
-        def judge_many(features: list[list[float]], many=many, n_in=config["n_in"]) -> list[float]:
-            return many(np.asarray(features)[:, :n_in]).tolist()
+        def judge_many(features: list[list[float]], parts=parts) -> list[float]:
+            x = np.asarray(features)
+            return platt(sum(np.asarray(many(x[:, :n_in])) for _, many, n_in in parts) / len(parts), a, b).tolist()
 
-        experts.append(Expert(f"{config['label']}_ai", config["label"], judge, judge_many))
+        experts.append(Expert(f"{label}_ai", label, judge, judge_many))
     return experts
 
 

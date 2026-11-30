@@ -72,13 +72,17 @@ class Variant:
     # random: 2026-11-29 より前の作り方（outline="random" と合わせると、前と同じ文書になる）
     # mix: 文書ごとに natural か random を選ぶ（学習用。両方の形を見せる）
     body: str = "natural"
+    # 難しい例にする文書の割合（2026-11-30。FINDINGS.md 4.23）。0 なら今までと同じ文書（乱数も使わない）。
+    # 難しい文書: 半分は全部の段落を字下げなし（\parindent=0）、description の箇条書きを多く・項目を長く、キャプションを長く
+    hard: float = 0.0
 
 
 VARIANT_ATTRS = ("cls", "text_font", "mono_font", "ja_font", "list_label")
 OUTLINES = ("tree", "random")
 BODIES = ("natural", "random", "mix")
 MIX_NATURAL = 0.5   # body="mix" のとき、自然な本文にする文書の割合（残りは前の作り方の本文）
-_ACTIVE: list = [Variant(), DEFAULT_CONTENT]   # 今作っている文書の Variant と材料（use_variant の中で入れ替える）
+_ACTIVE: list = [Variant(), DEFAULT_CONTENT]
+_NO_INDENT = [False]   # 今作っている文書が、全部の段落を字下げなしにする文書か（_random_document が決める）   # 今作っている文書の Variant と材料（use_variant の中で入れ替える）
 
 
 @contextmanager
@@ -104,6 +108,8 @@ def add_variant_args(parser) -> None:
                         help="見出しの並びの作り方（tree: 目次の木 / random: 前の作り方、見出しごとにくじ引き）")
     parser.add_argument("--body", default="natural", choices=BODIES,
                         help="本文の作り方（natural: 本物のレポートに近い並びと形 / random: 前の作り方 / mix: 文書ごとに半々）")
+    parser.add_argument("--hard", type=float, default=0.0,
+                        help="難しい例にする文書の割合（字下げの無い段落が続く・長い項目の description・長いキャプション）")
 
 
 def variant_from_args(args) -> Variant:
@@ -117,7 +123,8 @@ def variant_from_args(args) -> Variant:
         return out
 
     return Variant(only=parse(args.only), exclude=parse(args.exclude), content=args.content,
-                   outline=getattr(args, "outline", "tree"), body=getattr(args, "body", "natural"))
+                   outline=getattr(args, "outline", "tree"), body=getattr(args, "body", "natural"),
+                   hard=getattr(args, "hard", 0.0))
 
 
 def C() -> Content:
@@ -155,6 +162,8 @@ class Style:
     centered_headings: bool
     page_number: bool
     header: bool
+    no_indent: bool = False   # 全部の段落を字下げなし（\parindent=0。難しい文書だけ）
+    parskip: bool = False     # 段落の間を少し空ける（no_indent の文書の半分。実際のレポートに多い組み合わせ）
 
 
 def random_style(rng: random.Random, lang: str) -> Style:
@@ -202,6 +211,10 @@ def preamble(style: Style) -> str:
         lines.append(rf"\AtBeginDvi{{\special{{pdf:mapfile {JA_FONT_MAPS[style.ja_font]}}}}}")
     if style.gothic_body:
         lines.append(r"\renewcommand{\kanjifamilydefault}{\gtdefault}")
+    if style.no_indent:
+        lines.append(r"\setlength{\parindent}{0pt}")
+    if style.parskip:
+        lines.append(r"\setlength{\parskip}{0.5\baselineskip}")
     if style.centered_headings:
         lines.append(r"\usepackage{sectsty}\allsectionsfont{\centering}")  # sectsty は jsarticle 系では使えない
     header = {"ja": "学習用の文書", "en": "Training document"}[style.lang] if style.header else None
@@ -260,6 +273,11 @@ def natural() -> bool:
     return _ACTIVE[0].body == "natural"
 
 
+def hard() -> bool:
+    """今作っている文書を難しい例にするか（random_document が文書ごとに Variant.hard を 1 / 0 に決める）"""
+    return _ACTIVE[0].hard >= 1.0
+
+
 # 数式・コード・箇条書き・表・図を紹介する文（段落の最後に足す）と、数式の後の段落の書き出し。どの材料のパックでも使う言い回し
 INTRO = {"ja": ["次に示す。", "以下のようになる。", "結果は次のとおりである。", "手順は次のとおりである。", "これを以下に示す。"],
          "en": ["This is shown below.", "It is given as follows.", "The steps are listed below.",
@@ -279,6 +297,8 @@ def paragraph(rng: random.Random, lang: str, i: int, intro: bool = False, lead: 
     r = rng.random()
     if r < 0.15:
         prefix = r"\noindent "  # 字下げの無い段落
+    elif r < 0.3 and _NO_INDENT[0]:
+        pass   # 字下げなしの文書で太字の語で始まる段落は、項目が1つの description と見た目が同じで答えだけ違う（FINDINGS.md 4.23）
     elif r < 0.3:
         lead = rng.choice(C().words[lang]["leads"])
         text = rf"\textbf{{{lead}}}{C().words[lang]['sep'] or '　'}{text}"  # 太字で始まる段落（見出しと間違えやすい）
@@ -326,7 +346,11 @@ def short_item(rng: random.Random, lang: str) -> str:
 
 def list_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
     env = rng.choice(["itemize", "itemize", "enumerate", "description"])
-    if natural() and rng.random() < 0.5:
+    if hard() and rng.random() < 0.4:
+        env = "description"   # 見出し語と説明の項目が続く形（項目の間で割れやすい・段落と取り違えやすい）
+    if hard() and env == "description":
+        items = [decorate(rng, sentences(rng, lang, rng.randint(2, 4)), lang) for _ in range(rng.randint(2, 5))]   # 何行にもなる項目
+    elif natural() and rng.random() < 0.5:
         items = [short_item(rng, lang) for _ in range(rng.randint(2, 6))]   # 名詞だけの短い項目（本物の箇条書きに多い）
     else:
         items = [decorate(rng, sentences(rng, lang, rng.randint(1, 2)), lang) for _ in range(rng.randint(2, 5))]
@@ -376,6 +400,9 @@ def title_blocks(rng: random.Random, lang: str, i: int) -> list[SourceBlock]:
 
 def caption(rng: random.Random, lang: str, i: int) -> str:
     text = rng.choice(C().words[lang]["nouns"]) + rng.choice(C().words[lang]["captions"])
+    if hard() and rng.random() < 0.5:
+        # 文の続く長いキャプション（何行にもなり、段落と取り違えやすい）
+        text = text + ("。" if lang == "ja" else ". ") + sentences(rng, lang, rng.randint(1, 3))
     return rf"\caption{{{mark(f'b{i}s')}{text[0].upper() + text[1:]}{mark(f'b{i}e')}}}"
 
 
@@ -497,6 +524,8 @@ def random_document(rng: random.Random, lang: str, variant: Variant | None = Non
     variant = variant or Variant()
     if variant.body == "mix":
         variant = replace(variant, body="natural" if rng.random() < MIX_NATURAL else "random")
+    if 0.0 < variant.hard < 1.0:   # 0 なら乱数を使わない（今までと同じ文書）
+        variant = replace(variant, hard=1.0 if rng.random() < variant.hard else 0.0)
     with use_variant(variant):
         return _random_document(rng, lang)
 
@@ -554,6 +583,9 @@ def body_blocks(rng: random.Random, lang: str, start: int) -> list[SourceBlock]:
 
 def _random_document(rng: random.Random, lang: str) -> tuple[str, list[SourceBlock], Style]:
     style = random_style(rng, lang)
+    if hard() and rng.random() < 0.5:
+        style = replace(style, no_indent=True, parskip=rng.random() < 0.5)
+    _NO_INDENT[0] = style.no_indent
     blocks: list[SourceBlock] = []
     if rng.random() < (0.8 if natural() else 0.6):   # レポートにはたいていタイトルがある
         blocks += title_blocks(rng, lang, 0)

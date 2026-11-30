@@ -183,3 +183,22 @@ def test_mix_body_uses_both_kinds():
     natural = sum(any(intro in t for intro in doc_gen.INTRO["en"]) for t in texts)
     assert 5 < natural < 35
     assert texts[0] == random_document(random.Random(0), "en", Variant(body="mix"))[0]
+
+
+def test_hard_examples():
+    # hard=0 は今までと同じ文書（乱数も使わない）。hard=1 は全部が難しい文書: 字下げなし・長い description・長いキャプション
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).hard == 0.0
+    assert variant_from_args(parser.parse_args(["--hard", "0.3"])).hard == 0.3
+    for s in range(5):
+        assert random_document(random.Random(s), "ja", Variant(body="mix"))[0] == \
+            random_document(random.Random(s), "ja", Variant(body="mix", hard=0.0))[0]
+    hard = [random_document(random.Random(s), lang, Variant(hard=1.0)) for s in range(30) for lang in ("ja", "en")]
+    assert sum(r"\setlength{\parindent}{0pt}" in tex for tex, _, _ in hard) >= 15
+    assert sum(r"\begin{description}" in tex for tex, _, _ in hard) >= 15
+    easy = [random_document(random.Random(s), lang)[0] for s in range(30) for lang in ("ja", "en")]
+    assert not any(r"\parindent" in tex for tex in easy)
+    # 半分くらいの文書だけが難しい
+    texts = [random_document(random.Random(s), "en", Variant(hard=0.5))[0] for s in range(40)]
+    assert 8 <= sum(r"\parindent" in t for t in texts) <= 20
