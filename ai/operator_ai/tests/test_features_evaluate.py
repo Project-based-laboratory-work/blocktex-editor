@@ -7,7 +7,7 @@ import numpy as np
 
 from operator_ai import evaluate
 from operator_ai.features import FEATURES, measure
-from operator_ai.tests.test_analyze import SCORES, write_scores
+from operator_ai.tests.test_analyze import SCORES, row, write_scores
 
 
 def page_image(path, dark=False, band=0, columns=1, char=12):
@@ -64,3 +64,18 @@ def test_evaluate_operator_from_features(tmp_path, monkeypatch):
                         "--features", str(tmp_path / "features.csv")])
     row = next(line for line in md.splitlines() if line.startswith("| my_rules:choose"))
     assert "| 0.1167 | 0.6667 | 100% | 1.0 | 0.5 | 0.8 | 0.75 | 0.1 |" in row  # 暗い画像だけ B にすると、オラクルと同じ
+
+
+def test_weights_change_single_best_and_oracle(tmp_path):
+    # A は CER が良く f1 が低い、B は CER が少し悪く f1 が高い
+    rows = [row("x", "t:A", 10), row("x", "t:B", 20), row("y", "t:A", 10), row("y", "t:B", 20)]
+    for r in rows:
+        r["f1"] = 0.2 if r["setting"] == "t:A" else 0.9
+    write_scores(tmp_path / "scores.csv", rows)
+    write_features(tmp_path / "features.csv", {"x": False, "y": False})
+
+    md = evaluate.main(["--scores", str(tmp_path / "scores.csv"), "--features", str(tmp_path / "features.csv"),
+                        "--weights", "1.0", "0.5"])
+    lines = [line for line in md.splitlines() if line.startswith("| 1.0 |") or line.startswith("| 0.5 |")]
+    assert "| 1.0 | 単独ベスト（t:A） | 0.1 |" in lines[0]    # CER だけなら A（点 = CER 0.1）
+    assert "| 0.5 | 単独ベスト（t:B） | 0.15 |" in lines[2]   # 半々なら B（0.5 × 0.2 + 0.5 × 0.1 = 0.15）。A は 0.45

@@ -12,6 +12,13 @@
     python -m operator_ai.evaluate operator_ai.rules:choose operator_ai.rule_example:choose   # いくつも並べて比べる
       --scores  operator_ai/results/val/scores.csv    （既定）
       --features operator_ai/results/val/features.csv （既定）
+      --weights 1.0 0.9 0.75 0.5   （CER の重みをいくつか試す。f1 の重みは 1 − それ）
+
+重み（--weights）: CER と f1 の重みはまだ決めていない（README の「未決事項」）。
+いろいろな重みで、単独ベスト・オラクル・各オペレータの「点」を並べて比べるためのもの。
+    点 ＝ 画像ごとの  w × CER（1 で頭打ち）＋（1 − w）×（1 − f1）  の平均。小さいほど良い
+w = 1 なら CER だけ、w = 0 なら f1 だけ。重みで変わるのは単独ベストとオラクルの選び方で、
+オペレータが選ぶ設定は変わらない（同じ選び方を、重みごとのものさしで測り直す）。
 
 オペレータは「特徴量の dict を受け取り、設定の名前（"tesseract:up2" など）を返す関数」:
     def choose(f: dict) -> str:
@@ -27,6 +34,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from operator_ai.analyze import Case, condition_value, load, pooled, single_best, team_scores
+from operator_ai.analyze import f1 as row_f1
 
 RESULTS = Path("operator_ai/results/val")  # ai/ で実行する
 BREAKDOWN = ["dark_mode", "viewer", "lang", "columns", "effective_dpi"]
@@ -79,6 +87,38 @@ def summary(name: str, cases: list[Case], pick: dict[str, str], base: float, ora
     }
 
 
+def page_score(c: Case, setting: str, w: float) -> float:
+    """画像1枚の点（小さいほど良い）。f1 が無い画像は f1 = 0 として扱う"""
+    return w * min(c.cer(setting), 1.0) + (1 - w) * (1 - max(row_f1(c.settings[setting]), 0.0))
+
+
+def mean_score(cases: list[Case], pick: dict[str, str], w: float) -> float:
+    return sum(page_score(c, pick[c.name], w) for c in cases) / len(cases)
+
+
+def weighted_rows(w: float, cases: list[Case], settings: list[str], ops: dict[str, dict[str, str]]) -> list[dict]:
+    """重み w のものさしで、単独ベスト・オペレータ・オラクルを並べる"""
+    best = min(settings, key=lambda s: sum(page_score(c, s, w) for c in cases))
+    picks = {f"単独ベスト（{best}）": {c.name: best for c in cases}, **ops}
+    picks["オラクル（上限）"] = {
+        c.name: min(settings, key=lambda s: (page_score(c, s, w), c.errors(s))) for c in cases}
+    base = mean_score(cases, picks[f"単独ベスト（{best}）"], w)
+    oracle = mean_score(cases, picks["オラクル（上限）"], w)
+    rows = []
+    for name, pick in picks.items():
+        score = mean_score(cases, pick, w)
+        f1 = team_scores([c.settings[pick[c.name]] for c in cases])["f1"]
+        rows.append({
+            "CER の重み": w,
+            "方法": name,
+            "点": round(score, 4),
+            "cer_page": round(pooled(cases, lambda c, p=pick: p[c.name]), 4),
+            "f1": "-" if f1 is None else f1,
+            "差の埋まり具合（点で）": f"{round((base - score) / (base - oracle), 2) + 0.0:.0%}" if base > oracle else "-",
+        })
+    return rows
+
+
 def md_table(rows: list[dict]) -> str:
     cols = list(rows[0])
     out = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
@@ -86,7 +126,7 @@ def md_table(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
-def evaluate(specs: list[str], scores: Path, features_path: Path) -> str:
+def evaluate(specs: list[str], scores: Path, features_path: Path, weights: list[float] | None = None) -> str:
     cases, settings, skipped = load(scores)
     features = load_features(features_path)
     missing = [c.name for c in cases if c.name not in features]
@@ -123,6 +163,18 @@ def evaluate(specs: list[str], scores: Path, features_path: Path) -> str:
             rows.append(row)
     out += [md_table(rows), ""]
 
+    if weights:
+        ops = {n: p for n, p in picks.items() if n != "オラクル（上限）" and not n.startswith("単独ベスト")}
+        out += [
+            "## 重みごとの比較（CER の重み w、f1 の重み 1 − w）",
+            "",
+            "点 ＝ 画像ごとの w × CER（1 で頭打ち）＋（1 − w）×（1 − f1）の平均。小さいほど良い。"
+            "単独ベストとオラクルは、その重みの点で選び直している。cer_page と f1 は、選んだ設定でのふだんの値。",
+            "",
+            md_table([r for w in weights for r in weighted_rows(w, cases, settings, ops)]),
+            "",
+        ]
+
     for spec in specs:
         name = spec.rsplit(".", 1)[-1]
         pick = picks[name]
@@ -150,9 +202,13 @@ def main(argv: list[str] | None = None) -> str:
     parser.add_argument("operators", nargs="*", help="<モジュール>:<関数>（例 operator_ai.rule_example:choose）")
     parser.add_argument("--scores", type=Path, default=RESULTS / "scores.csv")
     parser.add_argument("--features", type=Path, default=RESULTS / "features.csv")
+    parser.add_argument("--weights", type=float, nargs="+", metavar="W",
+                        help="CER の重みをいくつか（0〜1。f1 の重みは 1 − W）。例 --weights 1.0 0.9 0.75 0.5")
     parser.add_argument("--out", type=Path, help="結果を Markdown で書き出す先（省略すると画面に出すだけ）")
     args = parser.parse_args(argv)
-    md = evaluate(args.operators, args.scores, args.features)
+    if args.weights and not all(0 <= w <= 1 for w in args.weights):
+        parser.error("--weights は 0〜1 の数")
+    md = evaluate(args.operators, args.scores, args.features, args.weights)
     print(md)
     if args.out:
         args.out.write_text(md, encoding="utf-8")
