@@ -147,9 +147,14 @@ OCR を回し直さなくても始められるように、val（854枚）の採�
 ```bash
 python -m operator_ai.evaluate operator_ai.rules:choose                                  # ai/ で
 python -m operator_ai.evaluate operator_ai.rules:choose operator_ai.rule_example:choose   # 並べて比べる
+python -m operator_ai.evaluate operator_ai.rules:choose --weights 1.0 0.9 0.75 0.5       # CER と f1 の重みをいくつか試す
 ```
 
 出力は、単独ベスト・自分のルール・オラクルの評価項目（`cer_page`・`f1`）と「差の埋まり具合」、参考の値（チームの評価と同じ `precision`・`recall`・`miou`・`order_acc`・`cer`）、条件ごとの `cer_page`、オラクルとの差が大きい画像の一覧。
+
+`--weights` を付けると「重みごとの比較」の表も出る。点 ＝ 画像ごとの w × CER ＋（1 − w）×（1 − f1）の平均（小さいほど良い。w が CER の重み）。重みごとに単独ベストとオラクルを選び直して、ルールと並べる。重みはまだ決めていない（下の「未決事項」）ので、いくつかの重みで試して比べるための機能。
+
+val での例（2026-11-22、`rule_example`）：CER だけ（w = 1.0）だとオラクルの f1 は 0.46 で、単独ベスト（0.57）より下がる。w = 0.9 にすると、オラクルの CER は 0.081 → 0.088 とほぼ変わらず、f1 は 0.62 に上がる。w = 0.5 より f1 寄りにすると、単独ベストが `easyocr:up2_lowtext` に変わる。
 
 **守ること**
 
@@ -306,6 +311,8 @@ ai/operator_ai/
 ## 未決事項
 
 - CER と f1 の重み：CER が良くなる代わりに、f1 がどこまで悪くなってよいか（例：f1 は単独ベストより下げない）
+  - 決め方の案（検討中）：val でいろいろな重みを試して（`evaluate --weights`）、test を開く前にメインの重みを1つ決めて書いておく。最終報告ではほかの重みの結果も並べる
+  - 決めた重みは、ルール版・学習版の両方の評価に同じものを使う（案）
 - 目標の数字（例：ルール版で単独ベストを上回る、学習版で差の半分以上を埋める）
 
 ## 変更の記録
@@ -314,6 +321,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-11-22 | `evaluate.py` に `--weights`（CER と f1 の重みをいくつか試して比べる）を追加。重みはまだ決めていない | natsuko |
 | 2026-11-22 | test（seed 2）の採点表・特徴量を `results/test/` に入れた。**ルール版ができるまで見ない**（注意書きを「最終テスト（test）」に追加） | natsuko |
 | 2026-11-21 | 評価項目を **CER（`cer_page`）と f1 の2つ**に決定。速さ（`sec_per_page`）は評価項目から外す（採点表には記録として残す）。CER で同点のときは、速いほうではなく f1 が高いほうを選ぶ | natsuko・chihiro |
 | 2026-11-21 | 進め方4（ルール版オペレータ）の担当を chihiro に決定 | natsuko・chihiro |
