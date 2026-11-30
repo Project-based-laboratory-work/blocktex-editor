@@ -110,7 +110,68 @@ def test_list_layout_counts_bold_start_rows():
                                                                        [0.16, 0.0, 1.0]]}
     assert list_layout(marks, blocks + [marks], page, 10.0)[2] == pytest.approx(np.log1p(3))
     # 行の記録が無い古い記録は 0
-    assert list_layout({"kind": "text", "bbox": [0.1, 0.1, 0.2, 0.2]}, blocks, page, 10.0) == [0.0] * 5
+    assert list_layout({"kind": "text", "bbox": [0.1, 0.1, 0.2, 0.2]}, blocks, page, 10.0) == [0.0] * 9
+    # 行の頭だけ書体が違う行（4つ目の値）: 割合と数。値が3つの古い記録では数えない
+    styled = {"kind": "text", "bbox": [0.13, 0.7, 0.8, 0.75], "rows": [[0.13, 0.0, 0.0, 1.0], [0.13, 0.0, 0.0, 1.0]]}
+    assert list_layout(styled, blocks, page, 10.0)[5:7] == [1.0, pytest.approx(np.log1p(2))]
+    assert list_layout(desc, blocks, page, 10.0)[5:] == [0.0] * 4
+    # 頭の語の後に空きがある行（5つ目の値）
+    gapped = {"kind": "text", "bbox": [0.13, 0.8, 0.8, 0.85], "rows": [[0.13, 0.0, 0.0, 0.0, 1.0], [0.13, 0.0, 0.0, 0.0, 0.0]]}
+    assert list_layout(gapped, blocks, page, 10.0)[7:] == [0.5, pytest.approx(np.log1p(1))]
+
+
+def test_gapped_start_needs_a_short_head_and_a_wide_gap():
+    from hybrid_extractor.features import gapped_start
+
+    def row(*words, gap=5.5, space=0.0, size=11.0):   # 1文字の幅 size。最初の語の後だけ gap、ほかの語の間は space
+        chars, x = [], 0.0
+        for k, word in enumerate(words):
+            for c in word:
+                chars.append({"c": c, "bbox": (x, 0.0, x + size, size), "size": size})
+                x += size
+            x += gap if k == 0 else space
+        return chars
+
+    assert gapped_start(row("補足", "費用と図書館を予測した。"))                     # 和文: 見出し語の後に半角の空き
+    assert not gapped_start(row("補足", "費用と図書館を予測した。", gap=0.0))         # 空きが無い
+    assert not gapped_start(row("表", "の結果から分かる。", gap=2.75))                # 1文字・英字の前後くらいの空き
+    assert gapped_start(row("Note.", "The", "map", "reflects", gap=6.0, space=3.5))  # 欧文: 語の間より広い
+    assert not gapped_start(row("The", "map", "reflects", "the", gap=3.5, space=3.5))  # 語の間と同じ
+    assert not gapped_start(row("pected.", "The", "map", "reflects", gap=6.0, space=3.5))  # 小文字で始まる（文の続き）
+    assert not gapped_start(row("費用と図書館を予測した", "。", gap=5.5))              # 頭が行のほとんど
+
+
+def test_doc_heads_counts_other_blocks_starting_with_a_head():
+    from hybrid_extractor.features import doc_heads, doc_info
+
+    def blk(rows):
+        return {"kind": "text", "bbox": [0.13, 0.1, 0.8, 0.2], "text": "x", "rows": rows}
+
+    desc = blk([[0.13, 0.0, 0.0, 0.0, 1.0], [0.13, 0.0, 0.0, 0.0, 1.0]])   # 2行とも見出し語で始まる
+    one = blk([[0.13, 1.0, 0.0, 0.0, 0.0], [0.13, 0.0, 0.0, 0.0, 0.0]])    # 1行目だけ（太字）
+    plain = blk([[0.13, 0.0, 0.0, 0.0, 0.0]])
+    marks = blk([[0.13, 0.0, 1.0, 0.0, 1.0], [0.13, 0.0, 1.0, 0.0, 1.0]])  # 記号で始まる行は数えない
+    doc = doc_info([{"page": 1, "blocks": [desc, one, plain, marks]}])
+    assert (doc["head_blocks"], doc["multi_head_blocks"]) == (2, 1)
+    assert doc_heads(plain, doc) == [pytest.approx(np.log1p(2)), pytest.approx(np.log1p(1))]
+    assert doc_heads(desc, doc) == [pytest.approx(np.log1p(1)), 0.0]          # 自分は数えない
+    assert doc_heads({"kind": "table", "bbox": [0, 0, 1, 1]}, doc) == [pytest.approx(np.log1p(2)), pytest.approx(np.log1p(1))]
+
+
+def test_styled_start_needs_a_short_head_in_another_font():
+    from hybrid_extractor.features import styled_start
+
+    def row(spec):   # [(文字列, 書体, 数式か)]
+        return [{"c": c, "font": f, "math_char": m} for text, f, m in spec for c in text]
+
+    assert styled_start(row([("Approach", "LMSans10-Regular", False), ("Themapreflects", "LMRoman10-Regular", False)]))
+    assert not styled_start(row([("Themapreflectsthesong", "LMRoman10-Regular", False)]))      # 全部同じ書体
+    assert not styled_start(row([("•", "Symbol", False), ("Themapreflects", "LMRoman10-Regular", False)]))   # 1文字（記号）
+    assert not styled_start(row([("Approachtothe", "LMSans10-Regular", False), ("map", "LMRoman10-Regular", False)]))  # 行のほとんど
+    assert not styled_start(row([("nx", "CMMI10", True), ("isthesizeofthe", "LMRoman10-Regular", False)]))   # 数式で始まる
+    # 文中の装飾: 頭は普通の書体、途中から斜体が長い（頭の書体が後ろにも出てくる）
+    assert not styled_start(row([("changes", "LMRoman10-Regular", False), ("theseasonas", "LMRoman10-Italic", False),
+                                 ("x", "LMRoman10-Regular", False), ("expected", "LMRoman10-Italic", False)]))
 
 
 def test_level_features_use_rank_in_document():

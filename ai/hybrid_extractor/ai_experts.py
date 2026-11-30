@@ -92,7 +92,8 @@ def mlp_prob(model: MLP, std, features: list[float]) -> float:
 def boundary_expert(path: Path = CHECKPOINTS / "boundary.pt") -> Continues:
     """「今のブロック（group）」に、次の行（row）が続く自信を返す関数。
     ブロックの1行目・最後の行・次の行の記録と、ページの記録から特徴を作る（train.boundary_examples と同じ）"""
-    prob, _ = load_expert(path)
+    prob, config = load_expert(path)
+    n_in = config.get("n_in")       # 無い古い重みは全部渡す（[:None] は全部）
     records: dict[int, dict] = {}   # 同じ行の記録は作り直さない（行の id → 記録）
     contexts: dict[int, dict] = {}
 
@@ -107,7 +108,8 @@ def boundary_expert(path: Path = CHECKPOINTS / "boundary.pt") -> Continues:
                 records[id(r)] = row_record(r, ctx)
             return records[id(r)]
 
-        return prob(pair_features(rec(group[0]), rec(group[-1]), rec(row), contexts[id(ctx)]))
+        # 手がかりは後ろに足していくので、前に学習した重みには、学習したときの数（n_in）だけ先頭から渡す
+        return prob(pair_features(rec(group[0]), rec(group[-1]), rec(row), contexts[id(ctx)])[:n_in])
 
     return continues
 

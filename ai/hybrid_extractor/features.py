@@ -61,6 +61,10 @@ def row_record(row: dict, ctx: PageContext) -> dict:
         "indented": ctx.indented(row),  # 段の左端より字下げされている
         "column": ctx.column(row["bbox"]),
         "n_chars": len(visible(row["chars"])),
+        # 行の頭だけ書体が違う（description の見出し語など）。記号・番号で始まる行は数えない（list_head で見る）
+        "styled": not LIST_HEAD.match(row["text"].lstrip()) and styled_start(visible(row["chars"])),
+        # 行の頭の短い語の後に、ほかの空きより大きい空きがある（見出し語と本文が同じ書体の description など）
+        "gapped": not LIST_HEAD.match(row["text"].lstrip()) and gapped_start(visible(row["chars"])),
     }
 
 
@@ -82,8 +86,53 @@ def block_record(block: Block, width: float, height: float) -> dict:
     }
 
 
+STYLED_RUN_MAX = 0.6   # 「書体が変わって始まる」: 行の頭の違う書体の部分が、行のこの割合以下（行の全部が違えば見出しなど）
+
+
+def styled_start(row: list[dict]) -> bool:
+    """行の頭の連続した文字の書体が、その行で一番多い書体と違うか（太字・ゴシック・斜体などの見出し語で始まる）。
+    書体の名前の一覧は使わず、同じ行の中で比べるだけ（見たことのない書体でも効く）"""
+    fonts = [ch["font"] for ch in row]
+    head = 1
+    while head < len(fonts) and fonts[head] == fonts[0]:
+        head += 1
+    if head < 2 or head > STYLED_RUN_MAX * len(fonts):   # 1文字だけ（記号）や、行のほとんどが同じ書体なら数えない
+        return False
+    if any(ch.get("math_char") for ch in row[:head]):     # 数式（$n_x$ など）で始まる行は、見出し語ではない
+        return False
+    main = max(set(fonts), key=fonts.count)
+    # 頭の書体が行の残りにも出てくるなら、見出し語ではなく文中の装飾（「changes *the season*…」の斜体など）
+    return fonts[0] != main and fonts[0] not in fonts[head:]
+
+
+GAP_WORD = 0.15   # 文字のサイズのこの割合以上の空きを、語の間の空きと数える
+GAP_MIN = 0.45    # 「頭の語の後の空き」は、文字のサイズのこの割合以上（和文の英字の前後の空き 0.25 より大きい）
+GAP_RATIO = 1.3   # 行のほかの語の間の空き（の真ん中の値）のこの倍以上
+GAP_HEAD_MAX = 15  # 頭の語の文字の数の上限
+
+
+def gapped_start(row: list[dict]) -> bool:
+    """行の頭の短い語（2〜15文字、行の6割以下）の後に、行のほかの語の間より大きい空きがあるか。
+    description の見出し語は、本文と同じ書体でも後ろに空き（\\labelsep）がある（和文の本文には空きがほぼ無い）。
+    小文字で始まる行（前の行からの文の続き。「pected. The …」の文の終わりの空き）と、数式で始まる行は数えない"""
+    if len(row) < 4:
+        return False
+    size = statistics.median(ch["size"] for ch in row)
+    gaps = [b["bbox"][0] - a["bbox"][2] for a, b in zip(row, row[1:])]
+    first = next((i for i, g in enumerate(gaps) if g >= GAP_WORD * size), None)
+    if first is None:
+        return False
+    head = first + 1
+    if head < 2 or head > GAP_HEAD_MAX or head > STYLED_RUN_MAX * len(row):
+        return False
+    if row[0]["c"].islower() or any(ch.get("math_char") for ch in row[:head]):
+        return False
+    rest = [g for g in gaps[head:] if g >= GAP_WORD * size]
+    return gaps[first] >= GAP_MIN * size and (not rest or gaps[first] >= GAP_RATIO * statistics.median(rest))
+
+
 def row_starts(block: Block, width: float) -> list[list[float]]:
-    """ブロックの行ごとの [左端（0〜1）, 太字の語で始まるか, 記号・番号で始まるか]。
+    """ブロックの行ごとの [左端（0〜1）, 太字の語で始まるか, 記号・番号で始まるか, 書体が変わって始まるか, 頭の語の後に空きがあるか]。
     箇条書きを、見出し語の単語ではなく見た目で見分けるため（description の「太字の見出し語＋説明」が縦に続く、
     記号がそろった位置で繰り返す）。太字で始まっても、行の全部が太字なら（見出し）数えない"""
     rows: list[list[tuple[dict, tuple]]] = [[]]
@@ -100,7 +149,10 @@ def row_starts(block: Block, width: float) -> list[list[float]]:
         bold = ["bold" in d for _, d in row]
         bold_start = bold[0] and not all(bold)
         marker = text[0] in BULLETS or bool(ENUM_HEAD.match(text + " ")) or bool(re.match(r"^\(?\d{1,2}[.)]", text))
-        out.append([round(row[0][0]["bbox"][0] / width, 5), float(bold_start), float(marker)])
+        chars = [ch for ch, _ in row]
+        styled = not marker and styled_start(chars)
+        gapped = not marker and gapped_start(chars)
+        out.append([round(row[0][0]["bbox"][0] / width, 5), float(bold_start), float(marker), float(styled), float(gapped)])
     return out
 
 
@@ -160,6 +212,10 @@ PAIR_FEATURE_NAMES = [
     "prev_size", "next_size", "size_ratio", "prev_height", "next_height", "same_font", "same_column", "x_overlap",
     *[f"prev_{k}" for k in ROW_KINDS], *[f"next_{k}" for k in ROW_KINDS], *[f"group_{k}" for k in GROUP_KINDS],
     "prev_list_head", "next_list_head", "prev_end_sentence", "prev_end_comma", "next_tiny", "log_next_chars",
+    # 行の頭だけ書体が違う（2026-11-30。description の項目の切れ目と、段落の切れ目を見分ける。前の重みは先頭の手がかりだけを使う）
+    "first_styled", "prev_styled", "next_styled",
+    # 行の頭の語の後に空きがある（2026-11-30。見出し語と本文が同じ書体のとき）
+    "first_gapped", "prev_gapped", "next_gapped",
 ]
 
 
@@ -204,6 +260,13 @@ def pair_features(first: dict, prev: dict, nxt: dict, ctx: dict) -> list[float]:
         float(bool(text_p) and text_p[-1] in COMMA),
         float(nxt["n_chars"] <= 3),                          # 数式の断片のような短い行
         math.log1p(nxt["n_chars"]),
+        # ブロックの1行目と次の行がどちらも見出し語で始まる → description の項目が続く。次だけなら新しいブロック。古い記録では 0
+        float(bool(first.get("styled"))),
+        float(bool(prev.get("styled"))),
+        float(bool(nxt.get("styled"))),
+        float(bool(first.get("gapped"))),
+        float(bool(prev.get("gapped"))),
+        float(bool(nxt.get("gapped"))),
     ]
 
 
@@ -242,6 +305,12 @@ BLOCK_FEATURE_NAMES = [
     "prev_is_figure", "next_is_figure", "repeats",
     # 箇条書きを見た目で見分ける手がかり（2026-11-28 に足した。前の重みは先頭の52個だけを使う）
     "rows_bold_start", "items_hanging", "markers_aligned", "indent_from_text_left", "bold_start_rows",
+    # 行の頭だけ書体が違う（太字に限らない。jsarticle の description の見出し語はゴシックの普通の太さ。2026-11-30。前の重みは先頭の57個）
+    "rows_styled_start", "styled_start_rows",
+    # 行の頭の語の後に空きがある行の割合と数（2026-11-30。前の重みは先頭の59個）
+    "rows_gapped_start", "gapped_start_rows",
+    # 文書の中で、ほかに「見出し語で始まる」ブロックがいくつあるか、そのうち見出し語で始まる行が2つ以上あるもの（description の箇条書き）がいくつあるか
+    "doc_head_blocks", "doc_multi_head_blocks",
 ]
 
 
@@ -306,6 +375,7 @@ def block_features(blocks: list[dict], i: int, page: dict, doc: dict) -> list[fl
         float(bool(nxt and nxt["kind"] == "figure")),
         float(text in doc["repeated"]),
         *list_layout(b, blocks, page, body),
+        *doc_heads(b, doc),
     ]
 
 
@@ -317,12 +387,14 @@ def list_layout(b: dict, blocks: list[dict], page: dict, body: float) -> list[fl
     - indent_from_text_left: ブロックの左端が、ページの本文の左端からどれだけ右にあるか（文字の数。箇条書きは字下げされる）
     - bold_start_rows: 太字の語で始まる行の数。description の箇条書きは項目ごとに1行ずつあるが、
       「太字の語で始まる段落」は最初の1行だけ（jsarticle の description はぶら下げにならないので、items_hanging では見分けられない）
+    - rows_styled_start / styled_start_rows: 行の頭だけ書体が違う行の割合と数（太字に限らない。古い記録（値が3つ）では 0）
+    - rows_gapped_start / gapped_start_rows: 行の頭の語の後に空きがある行の割合と数（古い記録（値が4つ以下）では 0）
     rows の無い古い記録では 0"""
     rows = b.get("rows") or []
     w = page["width"]
     unit = body / w   # 本文の文字1つの幅（0〜1）
     if not rows:
-        return [0.0, 0.0, 0.0, 0.0, 0.0]
+        return [0.0] * 9
     bold_rows = [r for r in rows if r[1]]
     others = [r[0] for r in rows if not r[1]]
     base = statistics.median(others) if others else None
@@ -339,7 +411,25 @@ def list_layout(b: dict, blocks: list[dict], page: dict, body: float) -> list[fl
         math.log1p(aligned),
         clip((b["bbox"][0] - text_left) / unit, -5, 20),
         math.log1p(len(bold_rows)),
+        sum(1 for r in rows if len(r) > 3 and r[3]) / len(rows),
+        math.log1p(sum(1 for r in rows if len(r) > 3 and r[3])),
+        sum(1 for r in rows if len(r) > 4 and r[4]) / len(rows),
+        math.log1p(sum(1 for r in rows if len(r) > 4 and r[4])),
     ]
+
+
+def head_rows(b: dict) -> tuple[bool, int]:
+    """(1行目が見出し語で始まるか, 見出し語で始まる行の数)。見出し語: 太字の語・書体が変わる・後ろに空きがある（記号・番号は除く）"""
+    heads = [bool(r[1] or (len(r) > 3 and r[3]) or (len(r) > 4 and r[4])) and not r[2] for r in b.get("rows") or []]
+    return bool(heads and heads[0]), sum(heads)
+
+
+def doc_heads(b: dict, doc: dict) -> list[float]:
+    """文書の中の、このブロック以外の「見出し語で始まる」ブロックの数と、「見出し語で始まる行が2つ以上」のブロックの数。
+    1つの文書の中では同じ書き方が繰り返されるので、ほかに description の箇条書きがあれば、このブロックもそうである見込みが上がる"""
+    starts, n = head_rows(b) if b["kind"] == "text" else (False, 0)   # doc_info は文字のブロックだけを数える
+    return [math.log1p(max(0, doc.get("head_blocks", 0) - starts)),
+            math.log1p(max(0, doc.get("multi_head_blocks", 0) - (n >= 2)))]
 
 
 def doc_info(pages: list[dict]) -> dict:
@@ -351,7 +441,9 @@ def doc_info(pages: list[dict]) -> dict:
             text = (b.get("text") or "").strip()
             if b["kind"] == "text" and text and len(text) <= 60 and b["bbox"][3] <= 0.15:
                 seen.setdefault(text, set()).add(page["page"])
-    return {"body": body, "font": font, "repeated": {t for t, on in seen.items() if len(on) >= 2}}
+    heads = [head_rows(b) for page in pages for b in page["blocks"] if b["kind"] == "text"]
+    return {"body": body, "font": font, "repeated": {t for t, on in seen.items() if len(on) >= 2},
+            "head_blocks": sum(1 for starts, _ in heads if starts), "multi_head_blocks": sum(1 for _, n in heads if n >= 2)}
 
 
 # =====================================================================
