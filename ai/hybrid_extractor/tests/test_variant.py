@@ -1,6 +1,7 @@
 """見た目の制限（doc_gen.Variant）と中身の材料のパック（content.py）のテスト。コンパイルはしない"""
 import argparse
 import random
+import re
 
 import pytest
 
@@ -68,3 +69,136 @@ def test_aozora_and_gutenberg_sentences():
     text = ("header\n*** START OF THE BOOK ***\nThe flame of a candle is a beautiful thing to study closely. "
             "It burns.\n*** END OF THE BOOK ***")
     assert gutenberg_sentences(text) == ["The flame of a candle is a beautiful thing to study closely."]
+
+
+def test_wide_adds_words_that_alt_never_uses():
+    # 学習用の wide に足した語は、評価用の alt と1語も重ならない（重なると、見たことのない中身の評価にならない）
+    from hybrid_extractor.content import WIDE_EXTRA_WORDS
+    for lang, extra in WIDE_EXTRA_WORDS.items():
+        for key, words in extra.items():
+            assert not set(words) & set(ALT.words[lang][key]), (lang, key)
+
+
+def test_wide_templates_fill_every_slot():
+    from hybrid_extractor.content import WIDE
+    from hybrid_extractor.doc_gen import fill_template
+    rng = random.Random(0)
+    for lang, templates in WIDE.templates.items():
+        for t in templates:
+            text = fill_template(rng, t, WIDE.words[lang], lang)
+            assert "{" not in text and "}" not in text
+    assert fill_template(random.Random(0), "{N} {v} {n}{e}", WIDE.words["en"], "en")[0].isupper()
+
+
+def test_text_packs_keep_default_math():
+    from hybrid_extractor.content import get_content
+    alt_text = get_content("alt_text")
+    assert alt_text.math_parts == DEFAULT.math_parts and alt_text.inline_parts == DEFAULT.inline_parts
+    assert alt_text.words == ALT.words
+
+
+def test_without_math_drops_gt_math_and_overlapping_preds():
+    from common.ir import Element, IRDocument, Page
+    from hybrid_extractor.generalization import without_math
+
+    def doc(elements):
+        return IRDocument("x.pdf", "t", [Page(1, 595, 842, "pt", elements)])
+
+    gt = doc([Element("text", (0.1, 0.1, 0.9, 0.2), text="段落", label="paragraph"),
+              Element("text", (0.3, 0.3, 0.7, 0.35), text="x=1", label="math")])
+    pred = doc([Element("text", (0.1, 0.1, 0.9, 0.2), text="段落", label="math"),      # 段落を数式と答えた → 残す
+                Element("text", (0.31, 0.3, 0.69, 0.35), text="x=1", label="paragraph")])  # 正解の数式に重なる → 外す
+    p, g = without_math(pred, gt)
+    assert [e.label for e in g.pages[0].elements] == ["paragraph"]
+    assert [e.label for e in p.pages[0].elements] == ["math"]
+
+
+def test_tree_outline_goes_deeper_one_level_at_a_time(monkeypatch):
+    # 目次の木（outline="tree"）: 崩れた文書を作らなければ、レベル1 から始まり、深くなるときは1段ずつ
+    from hybrid_extractor import doc_gen
+
+    monkeypatch.setattr(doc_gen, "IRREGULAR", 0.0)
+    rng = random.Random(0)
+    for _ in range(300):
+        levels = doc_gen.outline_levels(rng)
+        assert levels[0] == 1
+        assert all(b <= a + 1 for a, b in zip(levels, levels[1:]))
+
+
+def test_tree_outline_sometimes_irregular():
+    # 約1割は崩れた文書（1段飛ばす・1段深い・くじ引き）
+    from hybrid_extractor.doc_gen import outline_levels
+
+    rng = random.Random(1)
+    odd = sum(1 for _ in range(2000)
+              if (lv := outline_levels(rng))[0] != 1 or any(b > a + 1 for a, b in zip(lv, lv[1:])))
+    assert 0.03 < odd / 2000 < 0.15
+
+
+def test_outline_arg_and_random_mode():
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).outline == "tree"
+    assert variant_from_args(parser.parse_args(["--outline", "random"])).outline == "random"
+    # random（前の作り方）と tree では、同じ種でも違う文書になる
+    a = random_document(random.Random(3), "en", Variant(outline="random"))[0]
+    b = random_document(random.Random(3), "en", Variant(outline="tree"))[0]
+    assert a != b
+
+
+def _kinds(blocks):
+    """キャプションを除いたブロックの種類の並び（表・図は kind、それ以外は label）"""
+    return [b.kind if b.kind != "text" else b.label for b in blocks if b.label != "caption"]
+
+
+def test_natural_body_looks_like_a_report():
+    # 本文の作り方 natural: 同じ種類の段落でないブロックは続かない・見出しは文書の中で重ならない・
+    # 段落でないブロックの前は、たいてい段落
+    before_para = total = 0
+    for seed in range(60):
+        _, blocks, _ = random_document(random.Random(seed), "ja")
+        kinds = _kinds(blocks)
+        for a, b in zip(kinds, kinds[1:]):
+            assert not (a == b and a in ("list", "math", "code", "table", "figure"))
+            if b in ("list", "math", "code", "table", "figure"):
+                total += 1
+                before_para += a == "paragraph"
+        titles = [re.sub(r"\\mk\{[^}]*\}", "", b.tex).split("{", 1)[-1] for b in blocks if b.label == "heading"]
+        assert len(titles) == len(set(titles))
+    assert before_para / total > 0.6
+
+
+def test_body_arg():
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).body == "natural"
+    assert variant_from_args(parser.parse_args(["--body", "random"])).body == "random"
+
+
+def test_mix_body_uses_both_kinds():
+    # body="mix": 文書ごとに自然な本文と前の作り方の本文が混ざる（同じ種なら同じ文書）
+    from hybrid_extractor import doc_gen
+
+    texts = [random_document(random.Random(s), "en", Variant(body="mix"))[0] for s in range(40)]
+    natural = sum(any(intro in t for intro in doc_gen.INTRO["en"]) for t in texts)
+    assert 5 < natural < 35
+    assert texts[0] == random_document(random.Random(0), "en", Variant(body="mix"))[0]
+
+
+def test_hard_examples():
+    # hard=0 は今までと同じ文書（乱数も使わない）。hard=1 は全部が難しい文書: 字下げなし・長い description・長いキャプション
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).hard == 0.0
+    assert variant_from_args(parser.parse_args(["--hard", "0.3"])).hard == 0.3
+    for s in range(5):
+        assert random_document(random.Random(s), "ja", Variant(body="mix"))[0] == \
+            random_document(random.Random(s), "ja", Variant(body="mix", hard=0.0))[0]
+    hard = [random_document(random.Random(s), lang, Variant(hard=1.0)) for s in range(30) for lang in ("ja", "en")]
+    assert sum(r"\setlength{\parindent}{0pt}" in tex for tex, _, _ in hard) >= 15
+    assert sum(r"\begin{description}" in tex for tex, _, _ in hard) >= 15
+    easy = [random_document(random.Random(s), lang)[0] for s in range(30) for lang in ("ja", "en")]
+    assert not any(r"\parindent" in tex for tex in easy)
+    # 半分くらいの文書だけが難しい
+    texts = [random_document(random.Random(s), "en", Variant(hard=0.5))[0] for s in range(40)]
+    assert 8 <= sum(r"\parindent" in t for t in texts) <= 20

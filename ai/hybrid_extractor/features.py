@@ -15,6 +15,7 @@
 """
 
 import math
+from functools import lru_cache
 import re
 import statistics
 import unicodedata
@@ -60,6 +61,10 @@ def row_record(row: dict, ctx: PageContext) -> dict:
         "indented": ctx.indented(row),  # 段の左端より字下げされている
         "column": ctx.column(row["bbox"]),
         "n_chars": len(visible(row["chars"])),
+        # 行の頭だけ書体が違う（description の見出し語など）。記号・番号で始まる行は数えない（list_head で見る）
+        "styled": not LIST_HEAD.match(row["text"].lstrip()) and styled_start(visible(row["chars"])),
+        # 行の頭の短い語の後に、ほかの空きより大きい空きがある（見出し語と本文が同じ書体の description など）
+        "gapped": not LIST_HEAD.match(row["text"].lstrip()) and gapped_start(visible(row["chars"])),
     }
 
 
@@ -77,7 +82,78 @@ def block_record(block: Block, width: float, height: float) -> dict:
         "n_rows": block.n_rows,
         "first_indent": block.first_indent,
         "list_head": block.list_head,
+        "rows": row_starts(block, width),
     }
+
+
+STYLED_RUN_MAX = 0.6   # 「書体が変わって始まる」: 行の頭の違う書体の部分が、行のこの割合以下（行の全部が違えば見出しなど）
+
+
+def styled_start(row: list[dict]) -> bool:
+    """行の頭の連続した文字の書体が、その行で一番多い書体と違うか（太字・ゴシック・斜体などの見出し語で始まる）。
+    書体の名前の一覧は使わず、同じ行の中で比べるだけ（見たことのない書体でも効く）"""
+    fonts = [ch["font"] for ch in row]
+    head = 1
+    while head < len(fonts) and fonts[head] == fonts[0]:
+        head += 1
+    if head < 2 or head > STYLED_RUN_MAX * len(fonts):   # 1文字だけ（記号）や、行のほとんどが同じ書体なら数えない
+        return False
+    if any(ch.get("math_char") for ch in row[:head]):     # 数式（$n_x$ など）で始まる行は、見出し語ではない
+        return False
+    main = max(set(fonts), key=fonts.count)
+    # 頭の書体が行の残りにも出てくるなら、見出し語ではなく文中の装飾（「changes *the season*…」の斜体など）
+    return fonts[0] != main and fonts[0] not in fonts[head:]
+
+
+GAP_WORD = 0.15   # 文字のサイズのこの割合以上の空きを、語の間の空きと数える
+GAP_MIN = 0.45    # 「頭の語の後の空き」は、文字のサイズのこの割合以上（和文の英字の前後の空き 0.25 より大きい）
+GAP_RATIO = 1.3   # 行のほかの語の間の空き（の真ん中の値）のこの倍以上
+GAP_HEAD_MAX = 15  # 頭の語の文字の数の上限
+
+
+def gapped_start(row: list[dict]) -> bool:
+    """行の頭の短い語（2〜15文字、行の6割以下）の後に、行のほかの語の間より大きい空きがあるか。
+    description の見出し語は、本文と同じ書体でも後ろに空き（\\labelsep）がある（和文の本文には空きがほぼ無い）。
+    小文字で始まる行（前の行からの文の続き。「pected. The …」の文の終わりの空き）と、数式で始まる行は数えない"""
+    if len(row) < 4:
+        return False
+    size = statistics.median(ch["size"] for ch in row)
+    gaps = [b["bbox"][0] - a["bbox"][2] for a, b in zip(row, row[1:])]
+    first = next((i for i, g in enumerate(gaps) if g >= GAP_WORD * size), None)
+    if first is None:
+        return False
+    head = first + 1
+    if head < 2 or head > GAP_HEAD_MAX or head > STYLED_RUN_MAX * len(row):
+        return False
+    if row[0]["c"].islower() or any(ch.get("math_char") for ch in row[:head]):
+        return False
+    rest = [g for g in gaps[head:] if g >= GAP_WORD * size]
+    return gaps[first] >= GAP_MIN * size and (not rest or gaps[first] >= GAP_RATIO * statistics.median(rest))
+
+
+def row_starts(block: Block, width: float) -> list[list[float]]:
+    """ブロックの行ごとの [左端（0〜1）, 太字の語で始まるか, 記号・番号で始まるか, 書体が変わって始まるか, 頭の語の後に空きがあるか]。
+    箇条書きを、見出し語の単語ではなく見た目で見分けるため（description の「太字の見出し語＋説明」が縦に続く、
+    記号がそろった位置で繰り返す）。太字で始まっても、行の全部が太字なら（見出し）数えない"""
+    rows: list[list[tuple[dict, tuple]]] = [[]]
+    for ch, deco in zip(block.chars, block.decorations or [()] * len(block.chars)):
+        if ch["c"] == "\n" and ch["bbox"] is None:
+            rows.append([])
+        elif ch["bbox"] is not None and not ch["c"].isspace():
+            rows[-1].append((ch, deco))
+    out = []
+    for row in rows:
+        if not row:
+            continue
+        text = "".join(ch["c"] for ch, _ in row)
+        bold = ["bold" in d for _, d in row]
+        bold_start = bold[0] and not all(bold)
+        marker = text[0] in BULLETS or bool(ENUM_HEAD.match(text + " ")) or bool(re.match(r"^\(?\d{1,2}[.)]", text))
+        chars = [ch for ch, _ in row]
+        styled = not marker and styled_start(chars)
+        gapped = not marker and gapped_start(chars)
+        out.append([round(row[0][0]["bbox"][0] / width, 5), float(bold_start), float(marker), float(styled), float(gapped)])
+    return out
 
 
 # =====================================================================
@@ -136,6 +212,10 @@ PAIR_FEATURE_NAMES = [
     "prev_size", "next_size", "size_ratio", "prev_height", "next_height", "same_font", "same_column", "x_overlap",
     *[f"prev_{k}" for k in ROW_KINDS], *[f"next_{k}" for k in ROW_KINDS], *[f"group_{k}" for k in GROUP_KINDS],
     "prev_list_head", "next_list_head", "prev_end_sentence", "prev_end_comma", "next_tiny", "log_next_chars",
+    # 行の頭だけ書体が違う（2026-11-30。description の項目の切れ目と、段落の切れ目を見分ける。前の重みは先頭の手がかりだけを使う）
+    "first_styled", "prev_styled", "next_styled",
+    # 行の頭の語の後に空きがある（2026-11-30。見出し語と本文が同じ書体のとき）
+    "first_gapped", "prev_gapped", "next_gapped",
 ]
 
 
@@ -180,6 +260,13 @@ def pair_features(first: dict, prev: dict, nxt: dict, ctx: dict) -> list[float]:
         float(bool(text_p) and text_p[-1] in COMMA),
         float(nxt["n_chars"] <= 3),                          # 数式の断片のような短い行
         math.log1p(nxt["n_chars"]),
+        # ブロックの1行目と次の行がどちらも見出し語で始まる → description の項目が続く。次だけなら新しいブロック。古い記録では 0
+        float(bool(first.get("styled"))),
+        float(bool(prev.get("styled"))),
+        float(bool(nxt.get("styled"))),
+        float(bool(first.get("gapped"))),
+        float(bool(prev.get("gapped"))),
+        float(bool(nxt.get("gapped"))),
     ]
 
 
@@ -216,6 +303,14 @@ BLOCK_FEATURE_NAMES = [
     "gap_above", "gap_below", "prev_size_ratio", "next_size_ratio", "prev_same_font", "next_same_font",
     "prev_mono", "next_mono", "prev_list_head", "next_list_head", "prev_is_table", "next_is_table",
     "prev_is_figure", "next_is_figure", "repeats",
+    # 箇条書きを見た目で見分ける手がかり（2026-11-28 に足した。前の重みは先頭の52個だけを使う）
+    "rows_bold_start", "items_hanging", "markers_aligned", "indent_from_text_left", "bold_start_rows",
+    # 行の頭だけ書体が違う（太字に限らない。jsarticle の description の見出し語はゴシックの普通の太さ。2026-11-30。前の重みは先頭の57個）
+    "rows_styled_start", "styled_start_rows",
+    # 行の頭の語の後に空きがある行の割合と数（2026-11-30。前の重みは先頭の59個）
+    "rows_gapped_start", "gapped_start_rows",
+    # 文書の中で、ほかに「見出し語で始まる」ブロックがいくつあるか、そのうち見出し語で始まる行が2つ以上あるもの（description の箇条書き）がいくつあるか
+    "doc_head_blocks", "doc_multi_head_blocks",
 ]
 
 
@@ -279,7 +374,62 @@ def block_features(blocks: list[dict], i: int, page: dict, doc: dict) -> list[fl
         float(bool(prev and prev["kind"] == "figure")),     # キャプションは図・表のすぐ隣にある
         float(bool(nxt and nxt["kind"] == "figure")),
         float(text in doc["repeated"]),
+        *list_layout(b, blocks, page, body),
+        *doc_heads(b, doc),
     ]
+
+
+def list_layout(b: dict, blocks: list[dict], page: dict, body: float) -> list[float]:
+    """箇条書きの見た目の手がかり（行ごとの記録 rows から）:
+    - rows_bold_start: 太字の語で始まる行の割合
+    - items_hanging: 太字の語で始まり、ほかの行より左に出ている（ぶら下げの）行の数（description の項目の数）
+    - markers_aligned: 記号・番号で始まる行のうち、最初の記号と同じ位置にそろっている行の数（記号の種類は問わない）
+    - indent_from_text_left: ブロックの左端が、ページの本文の左端からどれだけ右にあるか（文字の数。箇条書きは字下げされる）
+    - bold_start_rows: 太字の語で始まる行の数。description の箇条書きは項目ごとに1行ずつあるが、
+      「太字の語で始まる段落」は最初の1行だけ（jsarticle の description はぶら下げにならないので、items_hanging では見分けられない）
+    - rows_styled_start / styled_start_rows: 行の頭だけ書体が違う行の割合と数（太字に限らない。古い記録（値が3つ）では 0）
+    - rows_gapped_start / gapped_start_rows: 行の頭の語の後に空きがある行の割合と数（古い記録（値が4つ以下）では 0）
+    rows の無い古い記録では 0"""
+    rows = b.get("rows") or []
+    w = page["width"]
+    unit = body / w   # 本文の文字1つの幅（0〜1）
+    if not rows:
+        return [0.0] * 9
+    bold_rows = [r for r in rows if r[1]]
+    others = [r[0] for r in rows if not r[1]]
+    base = statistics.median(others) if others else None
+    hanging = sum(1 for r in bold_rows if base is not None and r[0] < base - 0.5 * unit)
+    markers = [r[0] for r in rows if r[2]]
+    aligned = sum(1 for x in markers if abs(x - markers[0]) <= 0.3 * unit) if len(markers) >= 2 else 0
+    # 本文の左端: 同じ段（ページの左半分 / 右半分）の文字のブロックの左端の、下から4分の1
+    half = b["bbox"][0] >= 0.5
+    lefts = sorted(o["bbox"][0] for o in blocks if o["kind"] == "text" and (o["bbox"][0] >= 0.5) == half)
+    text_left = lefts[len(lefts) // 4] if lefts else b["bbox"][0]
+    return [
+        len(bold_rows) / len(rows),
+        math.log1p(hanging),
+        math.log1p(aligned),
+        clip((b["bbox"][0] - text_left) / unit, -5, 20),
+        math.log1p(len(bold_rows)),
+        sum(1 for r in rows if len(r) > 3 and r[3]) / len(rows),
+        math.log1p(sum(1 for r in rows if len(r) > 3 and r[3])),
+        sum(1 for r in rows if len(r) > 4 and r[4]) / len(rows),
+        math.log1p(sum(1 for r in rows if len(r) > 4 and r[4])),
+    ]
+
+
+def head_rows(b: dict) -> tuple[bool, int]:
+    """(1行目が見出し語で始まるか, 見出し語で始まる行の数)。見出し語: 太字の語・書体が変わる・後ろに空きがある（記号・番号は除く）"""
+    heads = [bool(r[1] or (len(r) > 3 and r[3]) or (len(r) > 4 and r[4])) and not r[2] for r in b.get("rows") or []]
+    return bool(heads and heads[0]), sum(heads)
+
+
+def doc_heads(b: dict, doc: dict) -> list[float]:
+    """文書の中の、このブロック以外の「見出し語で始まる」ブロックの数と、「見出し語で始まる行が2つ以上」のブロックの数。
+    1つの文書の中では同じ書き方が繰り返されるので、ほかに description の箇条書きがあれば、このブロックもそうである見込みが上がる"""
+    starts, n = head_rows(b) if b["kind"] == "text" else (False, 0)   # doc_info は文字のブロックだけを数える
+    return [math.log1p(max(0, doc.get("head_blocks", 0) - starts)),
+            math.log1p(max(0, doc.get("multi_head_blocks", 0) - (n >= 2)))]
 
 
 def doc_info(pages: list[dict]) -> dict:
@@ -291,7 +441,9 @@ def doc_info(pages: list[dict]) -> dict:
             text = (b.get("text") or "").strip()
             if b["kind"] == "text" and text and len(text) <= 60 and b["bbox"][3] <= 0.15:
                 seen.setdefault(text, set()).add(page["page"])
-    return {"body": body, "font": font, "repeated": {t for t, on in seen.items() if len(on) >= 2}}
+    heads = [head_rows(b) for page in pages for b in page["blocks"] if b["kind"] == "text"]
+    return {"body": body, "font": font, "repeated": {t for t, on in seen.items() if len(on) >= 2},
+            "head_blocks": sum(1 for starts, _ in heads if starts), "multi_head_blocks": sum(1 for _, n in heads if n >= 2)}
 
 
 # =====================================================================
@@ -310,6 +462,18 @@ CHAR_FEATURE_NAMES = [
     "size_ratio", "small", "base_shift", "italic_flag", "bold_flag", "gap_before", "gap_after", "x_in_line",
     "prev_math_font", "next_math_font",
 ]
+
+
+@lru_cache(maxsize=4096)
+def char_category_flags_cached(c: str) -> tuple[float, ...]:
+    """char_category_flags と同じ（同じ文字は何度も出てくるので、1回計算したら覚えておく）"""
+    return tuple(char_category_flags(c))
+
+
+@lru_cache(maxsize=256)
+def font_flags(font: str) -> tuple[float, float, float]:
+    """書体の名前から分かる (太字の数式・黒板太字・和文)。書体の種類は少ないので覚えておく"""
+    return float(bool(BF_FONT.search(font))), float(bool(BB_FONT.search(font))), float(bool(CJK_FONT.search(font)))
 
 
 def char_category_flags(c: str) -> list[float]:
@@ -349,10 +513,10 @@ def char_features(chars: list[dict], block_size: float, width: float, height: fl
     chars は inline_math_data.py の記録（bbox・baseline は 0〜1）か、抽出器の文字（pt）を to_char_records で直したもの"""
     bases = line_baselines(chars)
     size = block_size or 10.0
+    maths = [is_math(ch) for ch in chars]   # 前後の文字でも使うので、1回だけ求める
     feats = []
     for k, ch in enumerate(chars):
         synthetic = ch["bbox"] is None
-        font = ch["font"]
         prev = chars[k - 1] if k > 0 else None
         nxt = chars[k + 1] if k + 1 < len(chars) else None
         if synthetic:
@@ -367,12 +531,10 @@ def char_features(chars: list[dict], block_size: float, width: float, height: fl
         feats.append([
             float(synthetic and ch["c"] != "\n"),
             float(ch["c"] == "\n"),
-            float(is_math(ch)),   # 数式の文字（書体の名前＋短い斜体の英字・ギリシャ文字。extract.mark_char_kinds）
+            float(maths[k]),      # 数式の文字（書体の名前＋短い斜体の英字・ギリシャ文字。extract.mark_char_kinds）
             float(is_mono(ch)),   # 等幅（送り幅で決める）
-            float(bool(BF_FONT.search(font))),
-            float(bool(BB_FONT.search(font))),
-            float(bool(CJK_FONT.search(font))),
-            *char_category_flags(ch["c"]),
+            *font_flags(ch["font"]),
+            *char_category_flags_cached(ch["c"]),
             (ch["size"] / size) if not synthetic else 1.0,
             float(not synthetic and ch["size"] < size * 0.85),
             shift,                                           # ベースラインのずれ（上付きは負、下付きは正）
@@ -381,8 +543,8 @@ def char_features(chars: list[dict], block_size: float, width: float, height: fl
             gap_before,
             gap_after,
             x_in_line,
-            float(bool(prev and is_math(prev))),
-            float(bool(nxt and is_math(nxt))),
+            float(k > 0 and maths[k - 1]),
+            float(k + 1 < len(chars) and maths[k + 1]),
         ])
     return feats
 
@@ -408,3 +570,67 @@ def block_char_size(chars: list[dict]) -> float:
         if ch["bbox"] is not None and not ch["c"].isspace():
             counts[round(ch["size"], 1)] = counts.get(round(ch["size"], 1), 0) + 1
     return max(counts, key=lambda s: counts[s]) if counts else 10.0
+
+
+# =====================================================================
+# 見出しのレベルの手がかり（レベルの専門家。2026-11-28）
+# =====================================================================
+
+LEVEL_FEATURE_NAMES = [
+    "size_ratio", "rank_0", "rank_1", "rank_2", "rank_3plus", "rank_norm", "n_sizes", "ratio_to_max", "is_body_size",
+    "bold", "gap_above", "gap_below", "two_column", "body_font", "log_len",
+]
+
+
+def is_heading_like(b: dict, body: float) -> bool:
+    """見出しらしいブロック（ラベルの答えを使わずに選ぶ。学習のときと使うときで同じになるように）:
+    文字のブロックで、1〜2行、短く、太字か本文より大きい。キャプション・番号だけの行は除く"""
+    text = (b.get("text") or "").strip()
+    return (b["kind"] == "text" and 0 < len(text) <= 60 and b.get("n_rows", 1) <= 2 and not CAPTION_HEAD.match(text)
+            and not DIGITS_ONLY.match(text) and (bool(b.get("bold")) or (b.get("font_size") or 0) >= body * 1.05))
+
+
+def heading_sizes(pages: list[dict], body: float) -> list[float]:
+    """文書の中の見出しらしいブロックの大きさの種類（大きい順。0.3pt 以内は同じ大きさとみなす）"""
+    sizes = sorted({round(b["font_size"], 1) for p in pages for b in p["blocks"]
+                    if is_heading_like(b, body) and b.get("font_size")}, reverse=True)
+    out: list[float] = []
+    for s in sizes:
+        if not out or out[-1] - s > 0.3:
+            out.append(s)
+    return out
+
+
+def level_features(blocks: list[dict], i: int, page: dict, doc: dict) -> list[float]:
+    """見出しのレベルの手がかり。doc は {"body", "font", "sizes"（heading_sizes）, "two_column"（段組らしさ）}。
+    本文の何倍かだけでは、文書クラスや段組で大きさが変わる（jsarticle の2段組では subsection が本文と同じ大きさ）ので、
+    文書の中での大きさの順位と、上下の空きも見る"""
+    b = blocks[i]
+    body, h = doc["body"], page["height"]
+    size = b.get("font_size") or body
+    sizes = doc["sizes"] or [size]
+    rank = next((k for k, s in enumerate(sizes) if abs(s - size) <= 0.3), len(sizes))
+    prev = blocks[i - 1] if i > 0 else None
+    nxt = blocks[i + 1] if i + 1 < len(blocks) else None
+    return [
+        size / body,
+        *[float(rank == k) for k in range(3)], float(rank >= 3),
+        rank / max(1, len(sizes) - 1),
+        min(len(sizes), 4) / 4,
+        size / max(sizes),
+        float(abs(size - body) <= 0.3),
+        float(bool(b.get("bold"))),
+        clip((b["bbox"][1] - prev["bbox"][3]) * h / body, -5, 20) if prev else 20.0,
+        clip((nxt["bbox"][1] - b["bbox"][3]) * h / body, -5, 20) if nxt else 20.0,
+        doc["two_column"],
+        float(b.get("font") == doc["font"]),
+        math.log1p(len((b.get("text") or "").strip())),
+    ]
+
+
+def level_doc_info(pages: list[dict]) -> dict:
+    """level_features に渡す、文書全体の情報"""
+    body, font = doc_body(pages)
+    texts = [b for p in pages for b in p["blocks"] if b["kind"] == "text" and b.get("n_rows", 1) >= 2]
+    narrow = sum(1 for b in texts if b["bbox"][2] - b["bbox"][0] < 0.45) / len(texts) if texts else 0.0
+    return {"body": body, "font": font, "sizes": heading_sizes(pages, body), "two_column": narrow}

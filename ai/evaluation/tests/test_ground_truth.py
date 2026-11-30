@@ -173,3 +173,32 @@ def test_build_ground_truth_with_every_feature(has_tex, tmp_path, lang, seed):
     for el in elements:
         if el.label not in wide_labels:
             assert el.bbox[2] <= 0.52 or el.bbox[0] >= 0.48, (el.label, el.bbox)
+
+
+def test_clip_continuations_skips_floats_at_page_top():
+    # 前のページから続く段落（上の端から 300pt まで）の範囲に、ページの上に置かれた図（50〜150pt）が入らないように縮める
+    from common.ir import Page
+    from evaluation.ground_truth import BASELINE_TOLERANCE, Region, clip_continuations
+
+    pages = [Page(page=1, width=600, height=800, unit="pt"), Page(page=2, width=600, height=800, unit="pt")]
+    para = [Region(1, 700.0, 800.0), Region(2, 0.0, 300.0)]
+    figure = [Region(2, 50.0, 150.0, 0.0)]
+    later = [Region(2, 320.0, 400.0)]
+    clip_continuations({1: para, 2: figure, 3: later}, pages)
+    assert para[1].top == 150.0 + 2 * BASELINE_TOLERANCE   # 図の下から
+    assert para[1].bottom == 300.0                          # 目印で決まる端はそのまま
+    assert para[0].bottom == 800.0                          # 下にほかのブロックが無ければ、ページの下の端まで
+    assert figure[0].top == 50.0 and later[0].top == 320.0  # ほかのブロックは変えない
+
+
+def test_clip_continuations_before_float_at_page_bottom():
+    # 次のページへ続く段落（200pt から下の端まで）は、ページの下に置かれた表（650〜750pt）の上までにする
+    from common.ir import Page
+    from evaluation.ground_truth import BASELINE_TOLERANCE, Region, clip_continuations
+
+    pages = [Page(page=1, width=600, height=800, unit="pt"), Page(page=2, width=600, height=800, unit="pt")]
+    para = [Region(1, 200.0, 800.0), Region(2, 0.0, 100.0)]
+    table = [Region(1, 650.0, 750.0, 0.0)]
+    clip_continuations({1: para, 2: table}, pages)
+    assert para[0].bottom == 650.0 - 2 * BASELINE_TOLERANCE
+    assert para[1].top == 0.0

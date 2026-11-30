@@ -278,6 +278,28 @@ def block_regions(block: SourceBlock, start: Mark, end: Mark, pages: list[Page],
     return regions
 
 
+def clip_continuations(regions: dict[int, list[Region]], pages: list[Page]) -> None:
+    """ページ（段）をまたぐブロックの「続き」の範囲を、同じページ・同じ段のほかのブロックと重ならないように縮める（書き換える）。
+
+    続きの範囲は「ページの上の端から目印まで」「目印からページの下の端まで」なので、LaTeX がページの上や下に置いた図・表
+    （フロート）まで入ってしまい、正解の段落の枠と文字に図のキャプションが入っていた（hybrid_extractor/FINDINGS.md 4.17）。
+    上の端から始まる範囲は、その上にあるほかのブロックの下の端より下から、下の端までの範囲は、その下にあるほかのブロックの
+    上の端より上までにする。ほかのブロックの側は、目印で決まる端（続きではない端）だけを見る"""
+    owned = [(bid, r) for bid, rs in regions.items() for r in rs]
+    for bid, rs in regions.items():
+        for r in rs:
+            height = pages[r.page - 1].height
+            same = [o for oid, o in owned if oid != bid and o.page == r.page and o.column == r.column]
+            if r.top == 0.0:
+                above = [o.bottom for o in same if o.bottom != height and o.bottom < r.bottom]
+                if above:
+                    r.top = max(above) + r.tolerance + BASELINE_TOLERANCE
+            if r.bottom == height:
+                below = [o.top for o in same if o.top != 0.0 and o.top > r.top]
+                if below:
+                    r.bottom = min(below) - r.tolerance - BASELINE_TOLERANCE
+
+
 # ページ番号（pn）とヘッダー（hd）の目印。どちらも label="other" にする
 PAGE_MARK = re.compile(r"^(pn|hd)(\d+)s$")
 
@@ -311,6 +333,14 @@ def build_ground_truth(pdf_path: str, blocks: list[SourceBlock], source: str, tw
     body_glyphs = [g for g in glyphs if id(g) not in reserved]
     full_width_glyphs = glyphs  # 段をまたぐブロック自身は、取り分ける前の文字から集める
 
+    # ブロックごとの範囲。ページをまたぐブロックの続きの範囲は、ほかのブロックと重ならないように縮める
+    regions_of = {
+        block.id: block_regions(block, marks[f"b{block.id}s"], marks[f"b{block.id}e"], pages, two_column)
+        for block in blocks
+        if not block.full_width and f"b{block.id}s" in marks and f"b{block.id}e" in marks
+    }
+    clip_continuations(regions_of, pages)
+
     for block in blocks:
         start, end = marks.get(f"b{block.id}s"), marks.get(f"b{block.id}e")
         if start is None or end is None:  # 目印がPDFに出なかった（ページの外に流れたなど）
@@ -325,7 +355,7 @@ def build_ground_truth(pdf_path: str, blocks: list[SourceBlock], source: str, tw
         # 範囲ごとの枠。何も無い範囲（段の切れ目に目印だけがあるなど）は捨てる
         boxed = [
             (region, box)
-            for region in block_regions(block, start, end, pages, two_column)
+            for region in regions_of.get(block.id) or block_regions(block, start, end, pages, two_column)
             if (box := region_bbox(source_glyphs, region, graphics if uses_graphics else None)) is not None
         ]
         for region, box in boxed:

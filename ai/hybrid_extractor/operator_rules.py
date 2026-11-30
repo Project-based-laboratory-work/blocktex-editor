@@ -23,6 +23,7 @@
 """
 
 import argparse
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,8 +87,9 @@ def choose_experts(block: Block) -> list[Expert]:
     return chosen
 
 
-def decide_block(block: Block, info: DocInfo, experts: list[Expert] | None = None) -> Decision:
-    """専門家に聞いて、一番自信のある答えを採る。誰も THRESHOLD に届かなければ段落。
+def decide_block(block: Block, info: DocInfo, experts: list[Expert] | None = None,
+                 threshold: float = THRESHOLD) -> Decision:
+    """専門家に聞いて、一番自信のある答えを採る。誰も threshold に届かなければ段落。
     experts を渡さなければ、ルールの専門家（LABEL_EXPERTS）のうち、手がかりで選んだ人だけに聞く"""
     asked = choose_experts(block) if experts is None else experts
     opinions = {expert.name: expert.judge(block, info) for expert in asked}
@@ -95,7 +97,7 @@ def decide_block(block: Block, info: DocInfo, experts: list[Expert] | None = Non
     for name, confidence in opinions.items():  # 同じ自信なら先に聞いた専門家
         if confidence > best:
             best_name, best = name, confidence
-    if best_name is not None and best >= THRESHOLD:
+    if best_name is not None and best >= threshold:
         label = next(e.label for e in asked if e.name == best_name)
         return Decision(label, best_name, opinions)
     return Decision("paragraph", "default", opinions)
@@ -139,10 +141,26 @@ def block_feature_map(pages: list[PageBlocks]) -> dict[int, list[float]]:
     return features
 
 
-def decide_pages_ai(pages: list[PageBlocks], experts: list[Expert]) -> list[list[tuple[Block, Decision]]]:
+def precompute(experts: list[Expert], info: DocInfo) -> list[Expert]:
+    """まとめて判定できる専門家（judge_many）には、文書の全部のブロックを1回で判定してもらい、
+    その答えの表を引くだけの専門家に置き換える（速さのため。答えは1ブロックずつ聞いたときと同じ）"""
+    ids = list(info.features)
+    out = []
+    for e in experts:
+        if e.judge_many is None or not ids:
+            out.append(e)
+            continue
+        table = dict(zip(ids, e.judge_many([info.features[i] for i in ids])))
+        out.append(Expert(e.name, e.label, lambda b, _info, t=table: t[id(b)]))
+    return out
+
+
+def decide_pages_ai(pages: list[PageBlocks], experts: list[Expert],
+                    threshold: float = THRESHOLD) -> list[list[tuple[Block, Decision]]]:
     """AI モードの決め方（train.operator_decide と同じ順番）:
     表・図の領域 → そのまま、1ページ目のタイトル部分 → ルール、それ以外 → AI の専門家全員に聞く"""
     info = DocInfo(body_size(pages), body_font(pages), block_feature_map(pages))
+    experts = precompute(experts, info)
     headers = repeated_headers(pages)
     result = []
     for page in pages:
@@ -154,7 +172,7 @@ def decide_pages_ai(pages: list[PageBlocks], experts: list[Expert]) -> list[list
             elif i in titles:
                 decision = Decision(titles[i], "title_rule", {})
             else:
-                decision = decide_block(b, info, experts)
+                decision = decide_block(b, info, experts, threshold)
             items.append((b, decision))
         result.append(items)
     return result
@@ -174,6 +192,14 @@ def read_math(pdf_path: str, decided: list[list[tuple[Block, Decision]]], reader
     文中の数式の範囲は finder（文中の数式の専門家。省略すると INLINE_MATH_EXPERT）が見つける"""
     finder = finder or INLINE_MATH_EXPERT
     with pymupdf.open(pdf_path) as doc:
+        texts = [block for items in decided for block, decision in items
+                 if block.kind == "text" and block.chars and decision.label in INLINE_MATH_LABELS]
+        sizes = [(doc[b.page - 1].rect.width, doc[b.page - 1].rect.height) for b in texts]
+        if finder.find_many is not None:   # まとめて探せる専門家（AI）は、文書の段落を1回で
+            found = finder.find_many([(b.chars, w, h) for b, (w, h) in zip(texts, sizes)])
+        else:
+            found = [finder.find(b.chars, w, h) for b, (w, h) in zip(texts, sizes)]
+        spans_of = {id(b): spans for b, spans in zip(texts, found)}
         for items in decided:
             for block, decision in items:
                 if block.kind != "text" or not block.chars:
@@ -181,11 +207,10 @@ def read_math(pdf_path: str, decided: list[list[tuple[Block, Decision]]], reader
                 page = doc[block.page - 1]
                 if decision.label == "math":
                     block.tex = reader.read(page, block.chars)
-                elif decision.label in INLINE_MATH_LABELS:
-                    spans = finder.find(block.chars, page.rect.width, page.rect.height)
-                    if spans:
-                        read = {span: reader.read(page, block.chars[span[0]:span[1]]) for span in spans}
-                        block.runs = runs_with_math(block.chars, block.decorations, read)
+                elif spans_of.get(id(block)):
+                    spans = spans_of[id(block)]
+                    read = {span: reader.read(page, block.chars[span[0]:span[1]]) for span in spans}
+                    block.runs = runs_with_math(block.chars, block.decorations, read)
 
 
 def predict(pdf_path: str, continues: Continues = rule_continues, math: str = "rule",
@@ -202,28 +227,42 @@ def predict(pdf_path: str, continues: Continues = rule_continues, math: str = "r
     return to_labeled_ir(pages, labeled, os.path.basename(pdf_path), NAME)
 
 
+def label_threshold(directory: Path) -> float:
+    """AI のラベルの専門家の「これ未満なら段落」のしきい値。重みのフォルダに operator.json（{"threshold": 0.0}）があればその値、
+    無ければ THRESHOLD（0.5）。0 にすると、いつも一番自信のある専門家を選ぶ（段落の専門家がいるので、段落の逃げ道は要らない。
+    箇条書きの取りこぼしが減る。FINDINGS.md 4.16）"""
+    path = directory / "operator.json"
+    if path.exists():
+        return float(json.loads(path.read_text(encoding="utf-8"))["threshold"])
+    return THRESHOLD
+
+
 def predict_ai(pdf_path: str, math: str = "rule", math_checkpoint: str | None = None,
                inline_finder: str = "auto", checkpoints: str | None = None) -> IRDocument:
     """PDF → ラベル付きIR（AI モード）。区切り・ラベル・文中の数式の専門家を、学習した AI にする。
     重みは checkpoints/（train.py で作る）。inline_finder: "ai" / "rule" / "auto"（AI の重みがあれば AI）。
     checkpoints を渡すと checkpoints/<名前>/ の重みを使う（見た目を抜いて学習した実験の重み。train.py --checkpoints）。
     そこに文中の数式の重み（inline_math.pt）が無ければ、いつもの重みを使う"""
-    from hybrid_extractor.ai_experts import CHECKPOINTS, boundary_expert, inline_expert, label_experts
+    from hybrid_extractor.ai_experts import CHECKPOINTS, boundary_expert, expert_path, inline_expert, label_experts
 
     base = CHECKPOINTS / checkpoints if checkpoints else CHECKPOINTS
     inline_path = base / "inline_math.pt" if (base / "inline_math.pt").exists() else CHECKPOINTS_INLINE
     if inline_finder == "auto":
         inline_finder = "ai" if inline_path.exists() else "rule"
 
-    pages = extract_blocks(pdf_path, boundary_expert(base / "boundary.pt"))
-    decided = decide_pages_ai(pages, label_experts(base / "labels"))
+    pages = extract_blocks(pdf_path, boundary_expert(expert_path(base / "boundary")))   # .lgb（LightGBM）があればそちら
+    decided = decide_pages_ai(pages, label_experts(base / "labels"), label_threshold(base / "labels"))
     fix_code(decided)
     reader = make_reader(math, math_checkpoint)
     if reader is not None:
         finder = inline_expert(inline_path) if inline_finder == "ai" else INLINE_MATH_EXPERTS["rule"]
         read_math(pdf_path, decided, reader, finder)
     labeled = [[(b, d.label) for b, d in items] for items in decided]
-    return to_labeled_ir(pages, labeled, os.path.basename(pdf_path), NAME_AI)
+    levels = None
+    if expert_path(base / "levels" / "level1").exists():
+        from hybrid_extractor.ai_experts import heading_levels_ai
+        levels = heading_levels_ai(pages, labeled, base / "levels")   # 見出しのレベルの専門家（あれば）
+    return to_labeled_ir(pages, labeled, os.path.basename(pdf_path), NAME_AI, levels)
 
 
 def main() -> None:

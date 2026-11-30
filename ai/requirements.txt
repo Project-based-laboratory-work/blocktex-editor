@@ -13,6 +13,9 @@ matplotlib  # 学習用の数式画像の描画（mathtext）
 pillow
 pytest
 
+# ハイブリッドの抽出器の専門家（hybrid_extractor/gbdt.py。勾配ブースティングの決定木）
+lightgbm
+
 # Tesseract OCR（tesseract_ocr/）
 pytesseract
 pdf2image
