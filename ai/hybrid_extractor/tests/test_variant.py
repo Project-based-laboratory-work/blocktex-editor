@@ -224,3 +224,22 @@ def test_long_code():
     en = [b for _, blocks, _ in docs[1::2] for b in blocks if b.label == "code"]
     assert all(b.text.isascii() for b in en)
     assert not any("breaklines" in random_document(random.Random(s), "ja")[0] for s in range(30))
+
+
+def test_report_lists():
+    # report_lists=0 は今までと同じ文書（乱数も使わない）。report_lists=1 は箇条書きを本物のレポートのような形にする:
+    # 太字の題名だけの行（\textbf{…}\\）の後に説明、「入力:」の description、コードの文字（\texttt）が入った項目
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).report_lists == 0.0
+    assert variant_from_args(parser.parse_args(["--report-lists", "0.5"])).report_lists == 0.5
+    for s in range(5):
+        for lang in ("ja", "en"):
+            v = Variant(body="mix", hard=0.3, long_code=0.5)
+            assert random_document(random.Random(s), lang, v)[0] == \
+                random_document(random.Random(s), lang, Variant(body="mix", hard=0.3, long_code=0.5, report_lists=0.0))[0]
+    docs = [random_document(random.Random(s), lang, Variant(report_lists=1.0)) for s in range(40) for lang in ("ja", "en")]
+    lists = [b.tex for _, blocks, _ in docs for b in blocks if b.label == "list"]
+    assert any(re.search(r"\\textbf\{[^}]*\}\\\\", t) for t in lists)
+    assert any(r"\item[入力:]" in t or r"\item[Input:]" in t for t in lists)
+    assert sum(r"\texttt" in t for t in lists) >= len(lists) // 3

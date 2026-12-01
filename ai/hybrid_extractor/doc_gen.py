@@ -78,6 +78,9 @@ class Variant:
     # 本物のレポートのようなコードにするコードのブロックの割合（2026-12-01。FINDINGS.md 4.28）。0 なら今までと同じ文書。
     # 長い（12〜50行）・行番号（途中の番号から）・深い字下げ・折り返す長い行・コメント・ページをまたぐことがある
     long_code: float = 0.0
+    # 本物のレポートのような箇条書きにする箇条書きのブロックの割合（2026-12-01。FINDINGS.md 4.29）。0 なら今までと同じ文書。
+    # 太字の題名だけの1行の後に説明が続く項目（\textbf{題名}\\）、「入力:」「出力:」の短い description、コードの文字が入った項目
+    report_lists: float = 0.0
 
 
 VARIANT_ATTRS = ("cls", "text_font", "mono_font", "ja_font", "list_label")
@@ -115,6 +118,8 @@ def add_variant_args(parser) -> None:
                         help="難しい例にする文書の割合（字下げの無い段落が続く・長い項目の description・長いキャプション）")
     parser.add_argument("--long-code", type=float, default=0.0,
                         help="本物のレポートのようなコード（長い・行番号・深い字下げ・折り返し）にするコードのブロックの割合")
+    parser.add_argument("--report-lists", type=float, default=0.0,
+                        help="本物のレポートのような箇条書き（太字の題名の行＋説明・入力/出力の description・コードの文字）にする割合")
 
 
 def variant_from_args(args) -> Variant:
@@ -129,7 +134,8 @@ def variant_from_args(args) -> Variant:
 
     return Variant(only=parse(args.only), exclude=parse(args.exclude), content=args.content,
                    outline=getattr(args, "outline", "tree"), body=getattr(args, "body", "natural"),
-                   hard=getattr(args, "hard", 0.0), long_code=getattr(args, "long_code", 0.0))
+                   hard=getattr(args, "hard", 0.0), long_code=getattr(args, "long_code", 0.0),
+                   report_lists=getattr(args, "report_lists", 0.0))
 
 
 def C() -> Content:
@@ -349,7 +355,61 @@ def short_item(rng: random.Random, lang: str) -> str:
     return phrase[0].upper() + phrase[1:]
 
 
+IO_TERMS = {"ja": [["入力:", "出力:"], ["入力:", "出力:", "条件:"], ["引数:", "戻り値:"], ["目的:", "方法:", "結果:"]],
+            "en": [["Input:", "Output:"], ["Input:", "Output:", "Note:"], ["Args:", "Returns:"], ["Goal:", "Method:", "Result:"]]}
+
+
+def code_token(rng: random.Random) -> str:
+    """文の中のコードの文字（\\texttt の中身。_ は \\_ にする）"""
+    name, func = rng.choice(CODE_NAMES), rng.choice(CODE_FUNCS)
+    tok = rng.choice([f"{name}.{func}({rng.choice(CODE_NAMES)})", f"{func}()", f"{name}[{rng.randint(0, 9)}]",
+                      f"{name}={rng.randint(2, 512)}", f"{name}.{func}"])
+    return tok.replace("_", r"\_")
+
+
+def with_code(rng: random.Random, lang: str, text: str) -> str:
+    """文の頭か途中に、コードの文字を入れる"""
+    tok = rf"\texttt{{{code_token(rng)}}}"
+    if rng.random() < 0.5:
+        return tok + (" により" if lang == "ja" else " ") + text
+    return text.rstrip("。.") + ("（" + tok + "）。" if lang == "ja" else f" ({tok}).")
+
+
+def report_list_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
+    """本物のレポートのような箇条書き（Variant.report_lists）"""
+    kind = rng.choice(["titled", "titled", "io", "code"])
+    env, opts = rng.choice(["itemize", "itemize", "enumerate"]), ""
+    if kind == "titled":   # \item \textbf{題名}\\ 説明（題名だけで1行、説明は次の行から何行か）
+        items = []
+        for _ in range(rng.randint(2, 5)):
+            body = sentences(rng, lang, rng.randint(1, 3))
+            if rng.random() < 0.6:
+                body = with_code(rng, lang, body)
+            items.append(rf"\textbf{{{short_item(rng, lang)}}}\\" + "\n      " + body)
+        lines = [rf"\item {item}" for item in items]
+    elif kind == "io":     # \item[入力:] 短い説明（アルゴリズムの説明の頭）
+        env = "description"
+        terms = rng.choice(IO_TERMS[lang])
+        items = [short_item(rng, lang) + (rng.choice(["", "（" + rf"\texttt{{{code_token(rng)}}}" + "）"]) if lang == "ja"
+                                          else rng.choice(["", rf" (\texttt{{{code_token(rng)}}})"]))
+                 for _ in terms]
+        lines = [rf"\item[{t}] {item}" for t, item in zip(terms, items)]
+    else:                  # コードの文字が入った文の項目
+        lines = [rf"\item {with_code(rng, lang, sentences(rng, lang, rng.randint(1, 2)))}" for _ in range(rng.randint(2, 5))]
+    sep = "\n\n" if kind == "titled" and rng.random() < 0.5 else "\n"   # 項目の間の空行（本物のレポートにある）
+    first = lines[0]
+    head_end = first.index("]") + 1 if env == "description" else len(r"\item ")
+    lines[0] = first[:head_end] + mark(f"b{i}s") + first[head_end:]
+    lines[-1] += mark(f"b{i}e")
+    body = sep.join("  " + line for line in lines)
+    tex = "\n".join([rf"\begin{{{env}}}{opts}", body, rf"\end{{{env}}}"])
+    return SourceBlock(i, "list", None, tex)
+
+
 def list_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
+    report_lists = _ACTIVE[0].report_lists
+    if report_lists > 0.0 and rng.random() < report_lists:   # 0 なら乱数を使わない（今までと同じ文書）
+        return report_list_block(rng, lang, i)
     env = rng.choice(["itemize", "itemize", "enumerate", "description"])
     if hard() and rng.random() < 0.4:
         env = "description"   # 見出し語と説明の項目が続く形（項目の間で割れやすい・段落と取り違えやすい）
