@@ -62,3 +62,25 @@ def test_sweep_keeps_f1_at_least_single_best(tmp_path):
     md, chosen = train.sweep(scores, features, weights=[1.0, 0.5], kind="tree", seeds=(0,))
     assert chosen == 0.5
     assert "| 1.0 |" in md and "×（f1 が下がる）" in md
+
+
+def test_targets_are_differences_from_single_best(tmp_path):
+    scores, features = dark_light_data(tmp_path)
+    cases, settings, *_ = train.load_data(scores, features, 5)
+    y, _ = train.targets(cases, settings, 0.9)
+    best = settings.index("t:A")  # 明るいページが多いので A が単独ベスト
+    assert (y[:, best] == 0).all()
+    assert (y[:, 1 - best] != 0).any()
+
+
+def test_two_datasets_with_same_names_are_kept_apart(tmp_path):
+    a, b = tmp_path / "train", tmp_path / "train2"
+    a.mkdir(), b.mkdir()
+    sa, fa = dark_light_data(a)
+    sb, fb = dark_light_data(b)
+    cases, settings, _, features = train.load_many([sa, sb], [fa, fb])
+    assert len(cases) == 2 * 60 and len({c.name for c in cases}) == 120
+    assert "train2_doc_000000_p1_v0" in features
+    assert train.document("train2_doc_000000_p1_v0") != train.document("doc_000000_p1_v0")
+    md = train.train([sa, sb], [fa, fb], save=None)
+    assert "文書 40 個" in md

@@ -27,6 +27,9 @@ FEATURES = [
     "band_ratio",
     "ink_ratio", "char_height", "char_height_rel", "n_chars",
     "center_gap",
+    # 2026-11-30 に足した（実験2）。Tesseract が崩れる画像（縮小・灰色の地・暗い帯など）の手がかり
+    "contrast", "bg_noise", "band_brightness", "sharpness", "stroke_width", "char_height_iqr",
+    "line_gap_rel", "saturation",
 ]
 
 
@@ -51,6 +54,22 @@ def page_box(gray: np.ndarray, page_bg: float) -> tuple[int, int, int, int]:
     if len(cols) == 0 or len(rows) == 0:
         return 0, 0, w, h
     return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
+
+
+def saturation(image_path: str) -> float:
+    """色の鮮やかさの平均（0〜1）。セピアなど色の付いた背景の手がかり"""
+    img = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    return round(float(cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) / 255, 4)
+
+
+def line_gap(joined: np.ndarray, char_height: float) -> float:
+    """文字の行と行のすき間の中央値を、文字の高さで割ったもの（行が詰まっているほど小さい）"""
+    rows = (joined > 0).any(axis=1).astype(np.int8)
+    edges = np.flatnonzero(np.diff(rows))
+    gaps = [int(b - a) for a, b in zip(edges[1::2], edges[2::2])]  # 文字の行が終わってから次が始まるまで
+    if not gaps or char_height <= 0:
+        return 0.0
+    return round(float(statistics.median(gaps)) / char_height, 3)
 
 
 def measure(image_path: str) -> dict:
@@ -79,6 +98,19 @@ def measure(image_path: str) -> dict:
         and stats[i, cv2.CC_STAT_WIDTH] <= w / 10
     ]
     char_height = float(statistics.median(heights)) if heights else 0.0
+    q1, q3 = np.percentile(heights, [25, 75]) if heights else (0.0, 0.0)
+
+    # 文字と地のコントラスト・地のざらつき（灰色の地・JPEG の劣化で Tesseract が崩れやすい）
+    on = ink > 0
+    contrast = float(abs(np.median(page[on]) - np.median(page[~on]))) / 255 if on.any() and (~on).any() else 0.0
+    bg_noise = float(page[~on].std()) / 255 if (~on).any() else 0.0
+    # ビューアの帯の明るさ（帯が無ければページの地と同じにする）
+    band = np.ones_like(gray, bool)
+    band[y0:y1, x0:x1] = False
+    band_brightness = float(gray[band].mean()) / 255 if band.any() else page_bg / 255
+    # 線の太さ：文字の画素の数 ÷ 文字の縁の画素の数 × 2（1px の線なら 2、太いほど大きい）
+    edge = on & ~(cv2.erode(ink, np.ones((3, 3), np.uint8)) > 0)
+    stroke_width = 2 * float(on.sum()) / max(int(edge.sum()), 1)
 
     # 段組み：ページの真ん中（40%〜60%）に、文字の高さくらいの幅のすき間が縦に通っているか。
     # 文字のある行のうち「すき間の左にも右にも文字があり、すき間には無い」行の割合の最大。
@@ -87,6 +119,10 @@ def measure(image_path: str) -> dict:
     k = max(1, int(char_height * 0.6))
     joined = cv2.dilate(ink, np.ones((k, k), np.uint8))  # 文字の間を埋めて、1行を横に1本の帯にする
     text_rows = joined[(joined > 0).any(axis=1)] > 0
+    # 文字のくっきりさ（縮小・JPEG でぼけると小さい）：文字のまわりだけで、ラプラシアンの絶対値の平均をコントラストで割る
+    near = joined > 0
+    lap = np.abs(cv2.Laplacian(page, cv2.CV_64F))
+    sharpness = float(lap[near].mean()) / max(contrast * 255, 1.0) if near.any() else 0.0
     pw = joined.shape[1]
     win = max(3, int(char_height))
     lo, hi = int(pw * 0.4), int(pw * 0.6) - win
@@ -111,6 +147,14 @@ def measure(image_path: str) -> dict:
         "char_height_rel": round(char_height / h, 5),
         "n_chars": len(heights),
         "center_gap": round(center_gap, 4),
+        "contrast": round(contrast, 4),
+        "bg_noise": round(bg_noise, 4),
+        "band_brightness": round(band_brightness, 4),
+        "sharpness": round(sharpness, 4),
+        "stroke_width": round(stroke_width, 3),
+        "char_height_iqr": float(q3 - q1),
+        "line_gap_rel": line_gap(joined, char_height),
+        "saturation": saturation(image_path),
     }
 
 
