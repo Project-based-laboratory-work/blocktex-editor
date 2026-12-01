@@ -202,3 +202,25 @@ def test_hard_examples():
     # 半分くらいの文書だけが難しい
     texts = [random_document(random.Random(s), "en", Variant(hard=0.5))[0] for s in range(40)]
     assert 8 <= sum(r"\parindent" in t for t in texts) <= 20
+
+
+def test_long_code():
+    # long_code=0 は今までと同じ文書（乱数も使わない）。long_code=1 はコードを本物のレポートのような形にする:
+    # 長い・折り返す（breaklines）・行番号は途中の番号からのこともある
+    parser = argparse.ArgumentParser()
+    add_variant_args(parser)
+    assert variant_from_args(parser.parse_args([])).long_code == 0.0
+    assert variant_from_args(parser.parse_args(["--long-code", "0.5"])).long_code == 0.5
+    for s in range(5):
+        for lang in ("ja", "en"):
+            assert random_document(random.Random(s), lang, Variant(body="mix", hard=0.3))[0] == \
+                random_document(random.Random(s), lang, Variant(body="mix", hard=0.3, long_code=0.0))[0]
+    docs = [random_document(random.Random(s), lang, Variant(long_code=1.0)) for s in range(30) for lang in ("ja", "en")]
+    codes = [b for _, blocks, _ in docs for b in blocks if b.label == "code"]
+    assert codes and all("breaklines=true" in b.tex for b in codes)
+    assert all(len(b.text.splitlines()) >= 8 for b in codes)
+    assert any(len(line) >= 80 for b in codes for line in b.text.splitlines())
+    # 英語の文書のコメントは ASCII だけ（pdflatex でも通る）
+    en = [b for _, blocks, _ in docs[1::2] for b in blocks if b.label == "code"]
+    assert all(b.text.isascii() for b in en)
+    assert not any("breaklines" in random_document(random.Random(s), "ja")[0] for s in range(30))

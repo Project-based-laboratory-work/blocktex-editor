@@ -75,6 +75,9 @@ class Variant:
     # 難しい例にする文書の割合（2026-11-30。FINDINGS.md 4.23）。0 なら今までと同じ文書（乱数も使わない）。
     # 難しい文書: 半分は全部の段落を字下げなし（\parindent=0）、description の箇条書きを多く・項目を長く、キャプションを長く
     hard: float = 0.0
+    # 本物のレポートのようなコードにするコードのブロックの割合（2026-12-01。FINDINGS.md 4.28）。0 なら今までと同じ文書。
+    # 長い（12〜50行）・行番号（途中の番号から）・深い字下げ・折り返す長い行・コメント・ページをまたぐことがある
+    long_code: float = 0.0
 
 
 VARIANT_ATTRS = ("cls", "text_font", "mono_font", "ja_font", "list_label")
@@ -110,6 +113,8 @@ def add_variant_args(parser) -> None:
                         help="本文の作り方（natural: 本物のレポートに近い並びと形 / random: 前の作り方 / mix: 文書ごとに半々）")
     parser.add_argument("--hard", type=float, default=0.0,
                         help="難しい例にする文書の割合（字下げの無い段落が続く・長い項目の description・長いキャプション）")
+    parser.add_argument("--long-code", type=float, default=0.0,
+                        help="本物のレポートのようなコード（長い・行番号・深い字下げ・折り返し）にするコードのブロックの割合")
 
 
 def variant_from_args(args) -> Variant:
@@ -124,7 +129,7 @@ def variant_from_args(args) -> Variant:
 
     return Variant(only=parse(args.only), exclude=parse(args.exclude), content=args.content,
                    outline=getattr(args, "outline", "tree"), body=getattr(args, "body", "natural"),
-                   hard=getattr(args, "hard", 0.0))
+                   hard=getattr(args, "hard", 0.0), long_code=getattr(args, "long_code", 0.0))
 
 
 def C() -> Content:
@@ -499,7 +504,83 @@ def math_block(rng: random.Random, i: int) -> SourceBlock:
     return SourceBlock(i, "math", None, tex)
 
 
-def code_block(rng: random.Random, i: int) -> SourceBlock:
+# 本物のレポートのようなコードの材料（report_code）。言語は C 風・Python 風・ML 風
+CODE_NAMES = ["x", "n", "count", "buf", "node", "env", "nest", "result", "value", "idx", "label", "table", "key", "item",
+              "left", "right", "cond_code", "frame", "prev", "total", "ast", "stack", "args", "path", "width"]
+CODE_FUNCS = ["trans_stmt", "inc_label", "sprintf", "emit", "lookup", "insert", "push", "read_frame", "compute", "hash",
+              "printf", "append", "get", "parse_expr", "check_type"]
+CODE_COMMENTS = {"ja": ["ここで条件を調べる", "ラベルを1つ進める", "左が偽ならその場で飛ぶ", "表に登録する", "次のフレームを読む",
+                        "本体を必ず1回実行してから条件を判定する", "結果をまとめて返す", "空なら何もしない"],
+                 "en": ["check the condition here", "advance the label", "jump if the left side is false", "register in the table",
+                        "read the next frame", "run the body once before testing the condition", "return the result",
+                        "do nothing when empty"]}
+CODE_SYNTAX = {  # 言語 → (コメントの書き方, ブロックを開く行の形, 閉じる行, listings の言語)
+    "c": ("// {}", "{kw} ({a} < {b}) {{", "}}", "C"),
+    "py": ("# {}", "{kw} {a} < {b}:", None, "Python"),
+    "ml": ("(* {} *)", "| {F} ({a},{b}) ->", None, "Caml"),
+}
+
+
+def code_call(rng: random.Random) -> str:
+    names = rng.sample(CODE_NAMES, rng.randint(1, 4))
+    return f"{rng.choice(CODE_FUNCS)}({', '.join(names)})" if rng.random() < 0.6 else f"{rng.choice(CODE_FUNCS)} {' '.join(names)}"
+
+
+def report_code(rng: random.Random, lang: str) -> tuple[list[str], str]:
+    """本物のレポートのようなコードの行と、listings の言語の名前。長い行は 80〜130 文字（breaklines で折り返される）"""
+    kind = rng.choice(list(CODE_SYNTAX))
+    comment, opener, closer, language = CODE_SYNTAX[kind]
+    unit = rng.choice([2, 4])
+    depth, lines = 0, []
+    for _ in range(rng.randint(12, 50)):
+        r = rng.random()
+        pad = " " * (unit * depth)
+        if r < 0.07:
+            lines.append("")
+        elif r < 0.2:
+            text = rng.choice(CODE_COMMENTS[lang])
+            if rng.random() < 0.3:
+                text += ("。" if lang == "ja" else ". ") + rng.choice(CODE_COMMENTS[lang])
+            lines.append(pad + comment.format(text))
+        elif r < 0.35 and depth < 6:
+            lines.append(pad + opener.format(kw=rng.choice(["if", "while", "for"]), a=rng.choice(CODE_NAMES),
+                                             b=rng.choice(CODE_NAMES), F=rng.choice(["If", "While", "Call", "Assign"])))
+            depth += 1
+        elif r < 0.47 and depth > 0:
+            depth -= 1
+            if closer:
+                lines.append(" " * (unit * depth) + closer.format())
+        elif r < 0.57:   # 前の行にそろえた深い字下げ（ML の ^ でつなぐ行など）
+            lines.append(" " * rng.randint(16, 50) + rng.choice(["^ ", "+ ", "&& ", ""]) + code_call(rng))
+        else:
+            stmt = f"{rng.choice(CODE_NAMES)} = {code_call(rng)}"
+            if rng.random() < 0.25:   # 折り返す長い行
+                while len(pad + stmt) < rng.randint(80, 130):
+                    stmt += rng.choice([" + ", " ^ ", ", "]) + code_call(rng)
+            lines.append(pad + stmt + (";" if kind == "c" else ""))
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return lines, language
+
+
+def code_block(rng: random.Random, i: int, lang: str = "ja") -> SourceBlock:
+    long_code = _ACTIVE[0].long_code
+    if long_code > 0.0 and rng.random() < long_code:   # 0 なら乱数を使わない（今までと同じ文書）
+        lines, language = report_code(rng, lang)
+        opts = [r"basicstyle=\ttfamily" + rng.choice([r"\small", r"\small", r"\footnotesize"]), "columns=fixed",
+                "keepspaces=true", "showstringspaces=false", "breaklines=true"]
+        if rng.random() < 0.85:
+            opts.append(rf"numbers=left,numberstyle=\tiny,firstnumber={rng.choice([1, 1, rng.randint(2, 400)])}")
+        frame = rng.choice(["lines", "lines", "single", "none"])
+        if frame != "none":
+            opts.append(f"frame={frame}")
+        if rng.random() < 0.5:
+            opts.append(f"language={language}")
+        begin, end = rf"\begin{{lstlisting}}[{','.join(opts)}]", r"\end{lstlisting}"
+        tex = "\n".join([f"{mark(f'b{i}s')}\\par", begin, *lines, end, f"\\par{mark(f'b{i}e')}"])
+        return SourceBlock(i, "code", None, tex, own_line_marks=True, text="\n".join(lines))
     lines = rng.choice(C().code_snippets)
     if rng.random() < 0.5:
         begin, end = r"\begin{verbatim}", r"\end{verbatim}"
@@ -578,7 +659,7 @@ def body_blocks(rng: random.Random, lang: str, start: int) -> list[SourceBlock]:
         return figure_blocks(rng, lang, start)
     if r < 0.9:
         return [math_block(rng, start)]
-    return [code_block(rng, start)]
+    return [code_block(rng, start, lang)]
 
 
 def _random_document(rng: random.Random, lang: str) -> tuple[str, list[SourceBlock], Style]:
@@ -661,7 +742,7 @@ def body_blocks_again(rng: random.Random, lang: str, start: int, kind: str) -> l
     """紹介の段落を前に入れたので、番号を付け直して同じ種類のブロックを作り直す"""
     return {"list": lambda: [list_block(rng, lang, start)], "table": lambda: table_blocks(rng, lang, start),
             "figure": lambda: figure_blocks(rng, lang, start), "math": lambda: [math_block(rng, start)],
-            "code": lambda: [code_block(rng, start)]}[kind]()
+            "code": lambda: [code_block(rng, start, lang)]}[kind]()
 
 
 def _natural_document(rng: random.Random, lang: str, style: Style, blocks: list[SourceBlock]):
