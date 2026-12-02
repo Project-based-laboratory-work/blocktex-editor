@@ -2,6 +2,8 @@
 
 **状態：進め方1〜3（採点表 `score_all.py`、分析 `analyze.py`）まで。val 全部（850枚）で採点・分析済み。学習版（進め方5、`train.py`）の1つ目ができた。** この README は、何を作るか・どう進めるか・誰が何を担当するかの共有用。
 
+> **2段のオペレータ（案、2026-12-02）**：このページ単位の設定選び（①）の後ろに、ブロックごとに係（文字・太字・表・数式・図）を決めて呼ぶ ② オペレータを足す。オペレータが返すのはラベル付きIRで、係の結果を IR に書くのはオペレータ。渡すもの・返すものは [DESIGN.md](DESIGN.md)、型は [pipeline.py](pipeline.py)。chihiro・ikumi とはまだ合意していない。
+
 画像（スクリーンショット）を1枚受け取り、その画像に一番合う OCR の設定を1つ選ぶ。
 選ぶ候補は、Tesseract の psm・前処理（[tesseract_ocr/presets.py](../tesseract_ocr/presets.py)）と EasyOCR（[easyocr_ocr/presets.py](../easyocr_ocr/presets.py)）。
 文字を読むのは今ある Tesseract・EasyOCR で、ブロックの種類（見出し・段落など）を決めるのは構造化器（[image_rule_based](../image_rule_based/README.md)）。
@@ -400,6 +402,8 @@ ai/operator_ai/
   experiments.py # 進め方 5：学習版の精度を上げる実験（実験1〜4。結果は results/val/analysis/experiments/）
   server/        # IS計算サーバで EasyOCR を GPU で読む（setup.sh・score_easyocr.sbatch）
   predict.py     # 推論の入口。画像 → 設定を選ぶ → OCR → IR
+  pipeline.py    # 2段のオペレータの入出力の形（Plan・Block。案）
+  DESIGN.md      # オペレータが返すもの・係との受け渡し（案）
   data/          # 採点表・OCRの結果・学習済みモデル（.gitignore）
   results/       # チームで共有する採点表・特徴量・分析（git に入れる）。test/ はルールができるまで見ない
   tests/
@@ -456,6 +460,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-02 | オペレータを2段（① ページ単位・② ブロック単位）にする案と、オペレータが返すもの（ラベル付きIR）・係との受け渡しの案を [DESIGN.md](DESIGN.md)・[pipeline.py](pipeline.py) に書いた。太字のモデルとの受け渡しは chihiro の bold_detector の設計に合わせた（IR の `bold`・`runs` を書くのはオペレータ）。`runs` は行を上下の重なりで対応させる・`bold: false` は書かない・本文の箱が3つ未満なら呼ばない、は natsuko の案。**chihiro・ikumi とはまだ合意していない** | natsuko（案） |
 | 2026-12-02 | 実験7。train3（seed 4、4000文書）を作って採点した。train ＋ train2 ＋ train3（8000文書）で学習しても、val の差の埋まり具合は 39〜41% で、train ＋ train2 と変わらなかった。`train.py` と保存したモデル（train ＋ train2 で学習）は変えていない。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
 | 2026-12-01 | 実験5・6。train2（seed 3、2000文書）を作って採点した。`train.py` を ExtraTrees・w = 0.94 に変え、`--scores`・`--features` をいくつか並べられるようにした。train ＋ train2 で学習して val で `cer_page` 0.1041・f1 0.573（差の埋まり具合 40%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
 | 2026-11-30 | 学習版の精度を上げる実験1〜4（`experiments.py`）。`train.py` を、up2 との差を予想・特徴量20個・`max_features="sqrt"`・w = 0.9 に変えた。train（5585枚）で学習するのを本命にした。val で `cer_page` 0.1078・f1 0.583（差の埋まり具合 30%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
