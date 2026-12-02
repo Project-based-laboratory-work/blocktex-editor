@@ -131,3 +131,54 @@ def test_page_border_does_not_swallow_unread_math():
     assert len(hit) == 1
     x0, y0, x1, y1 = hit[0]
     assert y1 - y0 < 0.05  # ページの縁とつながって、ページの高さほどのかたまりにならない
+
+
+def test_numbers_inside_formula_are_not_table_cells():
+    formula = block(0.4, 0.3, 0.6, ["X={72,0}", "_!ー", "51+e+8"])
+    assert not route.is_number_table(formula)
+    table = block(0.3, 0.3, 0.7, ["精度 35.3 40.0", "再現率 22.9 94.4"])
+    assert route.is_number_table(table)
+
+
+def strokes(image, y0, y1, x0, x1):
+    """文字らしい墨（細い縦線の並び）を描く。塗りつぶすと ink_mask（まわりの明るさとの差）で縁しか墨にならないため"""
+    for x in range(x0, x1, 6):
+        image[y0:y1, x:x + 2] = 0
+
+
+def text_cells_table_page():
+    """「表1」のキャプションの下に、罫線の無い表（2列、2列目は文章が折り返す）がある白いページ"""
+    image = blank_page()
+    cap = Line("表1 実験の例", (0.4, 0.20, 0.6, 0.22), 0.9)
+    strokes(image, 200, 220, 320, 480)  # キャプションの墨
+    cells = []
+    for k, y in enumerate((250, 280, 310, 340)):
+        if k != 2:
+            strokes(image, y, y + 18, 240, 300)  # 1列目（数字）
+        strokes(image, y, y + 18, 360, 560)  # 2列目（文章）
+        cells.append(Line("x", (0.3, y / 1000, 0.7, (y + 18) / 1000), 0.9))
+    strokes(image, 420, 438, 80, 720)  # 表の下の段落（表より広い）
+    para = Line("その結果、精度を改善した。本研究では、画像の文書をレイアウトとして確認した。", (0.1, 0.42, 0.9, 0.438), 0.95)
+    blocks = [Block(bbox=(0.1, 0.2, 0.9, 0.22), kind="text", route="text", lines=[cap]),
+              Block(bbox=(0.3, 0.25, 0.7, 0.358), kind="text", route="text", lines=cells),
+              Block(bbox=(0.1, 0.42, 0.9, 0.438), kind="text", route="text", lines=[para])]
+    return image, blocks
+
+
+def test_borderless_table_under_caption_is_found_from_ink():
+    image, blocks = text_cells_table_page()
+    out = route.find_captioned_tables(blocks, image)
+    assert [b.route for b in out] == ["text", "table", "text"]
+    x0, y0, x1, y1 = out[1].bbox
+    assert abs(y0 - 0.25) < 0.005 and abs(y1 - 0.358) < 0.005  # 下の段落は入れない
+    assert abs(x0 - 0.3) < 0.005 and abs(x1 - 0.7) < 0.005
+    assert len(out[1].lines) == 4
+
+
+def test_no_table_without_caption_or_columns():
+    image, blocks = text_cells_table_page()
+    blocks[0].lines[0].text = "1 はじめに"
+    assert [b.route for b in route.find_captioned_tables(blocks, image)] == ["text", "text", "text"]
+    image, blocks = text_cells_table_page()
+    image[240:360, 240:300] = 255  # 1列目を消すと1列だけになる
+    assert [b.route for b in route.find_captioned_tables(blocks, image)] == ["text", "text", "text"]

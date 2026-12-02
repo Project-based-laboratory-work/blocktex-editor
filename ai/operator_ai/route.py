@@ -66,6 +66,15 @@ MATH_GARBLED_SYMBOLS = 0.3
 # どのブロックにも入っていない墨を探す前に消す、長い直線の長さ（ページの幅・高さに対する割合）。
 # ページの縁（ビューアの背景との境目）が墨になり、太らせると数式とつながって大きなかたまりになるのを防ぐ。分数の線はこれより短い
 FREE_INK_MAX_RULE = 0.2
+# 「表N」のキャプションの下の、罫線の無い表（キャプションから墨で探す）
+TABLE_CAPTION = re.compile(r"^\s*(表|Table)\s*[\d０-９]")
+CAPTION_TABLE_FIRST_GAP = 4.0  # キャプションから表の1行目までのすき間の最大（行の高さの何倍か）
+CAPTION_TABLE_ROW_GAP = 1.5  # 表の行と行のすき間の最大（行の高さの何倍か）
+CAPTION_TABLE_COLUMN_GAP = 1.5  # 列の間とみなす横の空白の最小（行の高さの何倍か）
+CAPTION_TABLE_SPAN_TOLERANCE = 0.03  # 表の行が、1行目（見出し）の左右の端からはみ出してよい幅（ページの幅に対する割合）
+CAPTION_TABLE_MIN_SPLIT_ROWS = 2  # 2列以上に分かれる行の最小数（見出しを含む）
+CAPTION_TABLE_MIN_ROW = 0.3  # 表の行とみなす墨の高さの最小（行の高さの何倍か）
+HEADER_ONLY_TABLE_LINES = 3.0  # 罫線から見つけた表を墨の行まで広げるのは、この高さ（行の何行分か）以下のとき（見出しの行だけの表）
 # OCR が読まなかった数式とみなす墨のかたまりの高さの最小（行の何行分か。小さな汚れ・点を拾わないように）
 UNREAD_MATH_MIN_LINES = 0.6
 # 同じく幅の最小（行の高さの何倍か）。ページ番号（1〜3桁）を拾わないように
@@ -117,9 +126,10 @@ def is_display(block: Block, blocks: list[Block]) -> bool:
 
 
 def is_number_table(block: Block) -> bool:
-    """罫線の無い表：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占める"""
+    """罫線の無い表：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占める。
+    数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）"""
     lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
-    rows = sum(len(NUMBER_TOKEN.findall(ln)) >= 2 for ln in lines)
+    rows = sum(sum(bool(NUMBER_TOKEN.fullmatch(w)) for w in ln.split()) >= 2 for ln in lines)
     return rows >= TABLE_MIN_NUMBER_ROWS and rows * 2 >= len(lines)
 
 
@@ -250,6 +260,141 @@ def find_unread_math(blocks: list[Block], image) -> list[Block]:
     return reading_order(blocks, found) if found else blocks
 
 
+def _ink_rows(ink, x0: int, x1: int, y_start: int, y_end: int) -> list[tuple[int, int]]:
+    """x0〜x1 の範囲で、墨のある行（上下の範囲 (y0, y1) px）を上から順に"""
+    import numpy as np
+
+    has = ink[y_start:y_end, x0:x1].any(axis=1)
+    rows, start = [], None
+    for y, v in enumerate(np.append(has, False)):
+        if v and start is None:
+            start = y
+        elif not v and start is not None:
+            rows.append((y_start + start, y_start + y))
+            start = None
+    return rows
+
+
+def _row_segments(ink, y0: int, y1: int, x0: int, x1: int, min_gap: int) -> list[tuple[int, int]]:
+    """1行の墨を、min_gap px 以上の横の空白で区切った (x0, x1) px の並び"""
+    import numpy as np
+
+    cols = np.flatnonzero(ink[y0:y1, x0:x1].any(axis=0))
+    if cols.size == 0:
+        return []
+    segments, start, last = [], cols[0], cols[0]
+    for c in cols[1:]:
+        if c - last > min_gap:
+            segments.append((x0 + start, x0 + last + 1))
+            start = c
+        last = c
+    segments.append((x0 + start, x0 + last + 1))
+    return segments
+
+
+def _carve(blocks: list[Block], box: Bbox) -> tuple[list[Block], list[Line]]:
+    """box の中に真ん中がある行を、ブロックから抜き出す。残った行は box の上と下で別のブロックにする"""
+    from operator_ai.layout import _center, _inside, sort_lines
+
+    out, taken = [], []
+    for b in blocks:
+        if b.route in ("table", "figure"):
+            out.append(b)
+            continue
+        if not b.lines:
+            if not _inside(_center(b.bbox), box):
+                out.append(b)
+            continue
+        inside = [ln for ln in b.lines if _inside(_center(ln.bbox), box)]
+        if not inside:
+            out.append(b)
+            continue
+        taken += inside
+        for part in ([ln for ln in b.lines if _center(ln.bbox)[1] < box[1]], [ln for ln in b.lines if _center(ln.bbox)[1] > box[3]]):
+            if part:
+                y = _union_box([ln.bbox for ln in part])
+                out.append(Block(bbox=(b.bbox[0], y[1], b.bbox[2], y[3]), kind=b.kind, route=b.route, label=b.label,
+                                 lines=sort_lines(part)))
+    return out, taken
+
+
+def find_captioned_tables(blocks: list[Block], image) -> list[Block]:
+    """「表N」のキャプションのすぐ下にある、罫線の無い表を墨から見つける（セルに文章が入った表、段落に混ざった表）。
+    キャプションの下の墨の行を、1行目（見出し）の左右の端からはみ出さず、行の間が詰まっている間だけ取る。
+    2列以上に分かれる行が2行以上あれば表にし、その中の行をまわりのブロックから抜き出す"""
+    import cv2
+    import numpy as np
+
+    from operator_ai.layout import ink_mask, reading_order, sort_lines
+
+    height, width = image.shape[:2]
+    line = _line_height(blocks)
+    px = max(2, int(line * height))
+    ink = ink_mask(image).astype(np.uint8)
+    long_h = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(2, int(width * FREE_INK_MAX_RULE))), np.uint8))
+    long_v = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(2, int(height * FREE_INK_MAX_RULE)), 1), np.uint8))
+    ink[(long_h > 0) | (long_v > 0)] = 0
+
+    captions = [ln for b in blocks if b.route == "text" for ln in b.lines or [] if TABLE_CAPTION.match(ln.text)]
+    for cap in sorted(captions, key=lambda ln: ln.bbox[1]):
+        left, right = column_of(Block(bbox=cap.bbox, kind="text", route="text"), blocks)
+        x0, x1 = int(left * width), int(np.ceil(right * width))
+        y_start = int(np.ceil(cap.bbox[3] * height)) + 1
+        min_row = max(2, int(CAPTION_TABLE_MIN_ROW * px))  # 罫線の切れ端・点などの低い墨は行にしない
+        rows = [r for r in _ink_rows(ink, x0, x1, y_start, min(height, y_start + int(px * (CAPTION_TABLE_FIRST_GAP + 1))))
+                if r[1] - r[0] >= min_row]
+        if not rows:
+            continue
+        first = rows[0]
+        if first[0] - y_start > CAPTION_TABLE_FIRST_GAP * px:
+            continue
+        head = _row_segments(ink, first[0], first[1], x0, x1, int(CAPTION_TABLE_COLUMN_GAP * px))
+        if len(head) < 2:
+            continue
+        tol = int(CAPTION_TABLE_SPAN_TOLERANCE * width)
+        span = (head[0][0] - tol, head[-1][1] + tol)
+        taken_rows, split_rows, prev_end = [first], 1, first[1]
+        for r in _ink_rows(ink, x0, x1, first[1], height):
+            if r[1] - r[0] < min_row:
+                continue
+            if r[0] - prev_end > CAPTION_TABLE_ROW_GAP * px:
+                break
+            segs = _row_segments(ink, r[0], r[1], x0, x1, int(CAPTION_TABLE_COLUMN_GAP * px))
+            if not segs or segs[0][0] < span[0] or segs[-1][1] > span[1]:
+                break
+            taken_rows.append(r)
+            split_rows += len(segs) >= 2
+            prev_end = r[1]
+        if split_rows < CAPTION_TABLE_MIN_SPLIT_ROWS:
+            continue
+        box = (round(max(0, head[0][0]) / width, 5), round(taken_rows[0][0] / height, 5),
+               round(min(width, head[-1][1]) / width, 5), round(taken_rows[-1][1] / height, 5))
+        found = [b for b in blocks if b.route in ("table", "figure") and _overlap_share(b.bbox, box) > 0.3]
+        if any(b.route == "figure" for b in found):
+            continue  # 図がすでにある
+        if found and (box[3] <= max(b.bbox[3] for b in found) + line
+                      or any(b.bbox[3] - b.bbox[1] > HEADER_ONLY_TABLE_LINES * line for b in found)):
+            continue  # 罫線から見つけた表がすでにある（見出しの行だけの表でなければ、そのままにする）
+        # 罫線から見つけた表が見出しの行だけ（セルに文章が入った行に罫線が無い）なら、墨で見つけた行まで広げる
+        old_lines = [ln for b in found for ln in b.lines or []]
+        box = _union_box([box] + [b.bbox for b in found])
+        blocks = [b for b in blocks if not any(b is f for f in found)]
+        blocks, lines = _carve(blocks, box)
+        table = Block(bbox=box, kind="table", route="table", lines=sort_lines(old_lines + lines))
+        blocks = reading_order(blocks, [table])
+    return blocks
+
+
+def _overlap_share(a: Bbox, b: Bbox) -> float:
+    """a と b の重なりの、小さいほうの面積に対する割合"""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return w * h / smaller if smaller > 0 else 0.0
+
+
 def expand_math(blocks: list[Block], image) -> list[Block]:
     """数式の箱を、上下・横の近くにある、どのブロックにも入っていない墨のかたまりまで広げる
     （OCR が数式の1行を読めず、箱が小さくなるのを防ぐ。分数の上下・添え字・2行目など）"""
@@ -334,7 +479,8 @@ def assign_routes(blocks: list[Block], image=None) -> list[Block]:
     merged = merge_fragments(routed)
     if image is None:
         return merged
-    # 読めなかった数式を足したら、読めた数式の切れ端ともう一度まとめる
+    # 罫線の無い表をキャプションから探してから、読めなかった数式を足し、読めた数式の切れ端ともう一度まとめる
+    merged = find_captioned_tables(merged, image)
     return expand_math(merge_fragments(find_unread_math(merged, image)), image)
 
 
