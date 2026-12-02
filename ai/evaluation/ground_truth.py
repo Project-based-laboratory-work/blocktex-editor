@@ -28,8 +28,9 @@ from evaluation.synth_doc import SourceBlock
 # 行と行の間は16pt前後あるので、5ptなら隣の行の文字は入らない
 BASELINE_TOLERANCE = 5.0
 # 別行立ての数式は、分数の分子・分母などがベースラインから大きくずれるので広くとる。
-# 数式の前後には段落より広い空き（\abovedisplayskip など）があるので、隣の段落の文字は入らない
-MATH_TOLERANCE = 14.0
+# 数式の前後には段落より広い空き（\abovedisplayskip など）があるので、隣の段落の文字は入らない。
+# 14pt では \int_{0}^{1} の大きな積分記号が漏れ、24pt では隣の段落の文字が入った（check_dataset で数式の多い60件を確かめた）
+MATH_TOLERANCE = 18.0
 
 PtBox = tuple[float, float, float, float]  # (x0, y0, x1, y1)。pt、上からの距離（正規化する前）
 

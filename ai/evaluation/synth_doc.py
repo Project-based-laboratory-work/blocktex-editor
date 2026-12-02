@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw
 
 # 文書に入れられるもの。見出し・段落・箇条書きはいつも入る
-FEATURES = ["title", "decoration", "table", "figure", "math", "code", "two_column", "page_number", "header"]
+FEATURES = ["title", "decoration", "table", "figure", "math", "code", "two_column", "page_number", "header", "fonts"]
 
 PREAMBLE = r"""\documentclass[uplatex,a4paper,%(size)s%(columns)s]{jsarticle}
 \usepackage[dvipdfmx]{graphicx}
@@ -23,7 +23,7 @@ PREAMBLE = r"""\documentclass[uplatex,a4paper,%(size)s%(columns)s]{jsarticle}
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{listings}
-\newcommand{\mk}[1]{\leavevmode\special{pdf:dest (#1) [@thispage /XYZ @xpos @ypos null]}}
+%(fonts)s\newcommand{\mk}[1]{\leavevmode\special{pdf:dest (#1) [@thispage /XYZ @xpos @ypos null]}}
 %(pagestyle)s
 \begin{document}
 """
@@ -43,6 +43,61 @@ PAGE_STYLE = r"""\makeatletter
 \pagestyle{evalpage}"""
 PAGE_NUMBER_FOOT = r"\hfil\mk{pn\thepage s}\thepage\mk{pn\thepage e}\hfil"
 HEADER_TEXT = {"ja": "評価用の文書", "en": "Evaluation document"}  # ヘッダー（柱）の文字。右寄せにする
+
+# 書体（PDF読み込みの許可リストの段階1。ai/CONSTRAINTS.md）。書体の名前に頼るルールが崩れないかを見るため。
+# 数式の書体は CM 系（既定・lmodern・mathpazo・mathptmx）だけ（数式OCR の学習書体と同じ）。ほかの本文の書体は数式を変えない。
+# 学習データ（hybrid_extractor/doc_gen.py）と同じ書体もあるが、文書の作り方は別。
+# 欧文の本文: (プリアンブル, T1 で組めるか)。T1 で組めないもの（CM のまま）は、cm-super が無い環境だと
+# 名前の無いビットマップ書体（Type3）になり、合字などの文字が消えるので、T1 と組み合わせない
+TEXT_FONTS = {
+    "default": ("", False),
+    "lmodern": (r"\usepackage{lmodern}", True),
+    "times": (r"\usepackage{times}", True),
+    "palatino": (r"\usepackage{palatino}", True),
+    "helvet": (r"\usepackage{helvet}\renewcommand{\familydefault}{\sfdefault}", True),
+    "bookman": (r"\usepackage{bookman}", True),
+    "charter": (r"\usepackage{charter}", True),
+    "newcent": (r"\usepackage{newcent}", True),
+    "mathptmx": (r"\usepackage{mathptmx}", True),
+    "mathpazo": (r"\usepackage{mathpazo}", True),
+}
+# 等幅（コード）。inconsolata は入っていない環境があるので使わない
+MONO_FONTS = {"default": "", "courier": r"\usepackage{courier}"}
+# 和文。dvipdfmx のマップを \special{pdf:mapfile} で切り替える（None は既定のマップ）
+JA_FONT_MAPS = {"default": None, "ipaex": "uptex-ipaex.map", "ipa": "uptex-ipa.map", "haranoaji": "uptex-haranoaji.map"}
+T1_RATE = 0.3  # \usepackage[T1]{fontenc} を付ける割合（T1 で組める書体のときだけ）
+
+
+@dataclass
+class Fonts:
+    """文書の書体。キーは TEXT_FONTS / MONO_FONTS / JA_FONT_MAPS のもの"""
+    ja: str = "default"
+    text: str = "default"
+    mono: str = "default"
+    t1: bool = False
+
+    def preamble(self) -> str:
+        """\\begin{document} の前に足す行（何も変えなければ空）"""
+        lines = [r"\usepackage[T1]{fontenc}"] if self.t1 else []
+        lines += [tex for tex in (TEXT_FONTS[self.text][0], MONO_FONTS[self.mono]) if tex]
+        if JA_FONT_MAPS[self.ja]:
+            lines.append(rf"\AtBeginDvi{{\special{{pdf:mapfile {JA_FONT_MAPS[self.ja]}}}}}")
+        return "".join(line + "\n" for line in lines)
+
+    def tags(self) -> dict[str, str]:
+        """評価の切り口（どの書体で崩れたか）に使う tags"""
+        return {"font_ja": self.ja, "font_en": self.text, "font_tt": self.mono, "fontenc": "T1" if self.t1 else "OT1"}
+
+
+def random_fonts(rng: random.Random) -> Fonts:
+    """書体をランダムに選ぶ。T1 は、本文の書体が T1 で組めて、等幅も T1 で組めるとき（courier か lmodern）だけ"""
+    text = rng.choice(list(TEXT_FONTS))
+    mono = rng.choice(list(MONO_FONTS))
+    t1 = TEXT_FONTS[text][1] and rng.random() < T1_RATE
+    if t1 and text != "lmodern":
+        mono = "courier"  # CM の等幅は T1 で組めない（lmodern は等幅も T1 の Latin Modern になる）
+    return Fonts(ja=rng.choice(list(JA_FONT_MAPS)), text=text, mono=mono, t1=t1)
+
 
 # 言語ごとの材料。英語の文書がASCIIだけになるように、英語側には日本語を入れない
 WORDS = {
@@ -105,12 +160,15 @@ def page_style(page_number: bool, header: str | None) -> str:
     return PAGE_STYLE % {"head": head, "foot": PAGE_NUMBER_FOOT if page_number else ""}
 
 
-def preamble(size: str = "11pt", two_column: bool = False, page_number: bool = False, header: str | None = None) -> str:
-    """文書の頭（\\begin{document} まで）。header はヘッダー（柱）に出す文字"""
+def preamble(
+    size: str = "11pt", two_column: bool = False, page_number: bool = False, header: str | None = None, fonts: Fonts | None = None
+) -> str:
+    """文書の頭（\\begin{document} まで）。header はヘッダー（柱）に出す文字。fonts を渡さなければ既定の書体"""
     return PREAMBLE % {
         "size": size,
         "columns": ",twocolumn" if two_column else "",
         "pagestyle": page_style(page_number, header),
+        "fonts": fonts.preamble() if fonts else "",
     }
 
 
@@ -361,11 +419,14 @@ def code_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
     return SourceBlock(i, "code", None, tex, own_line_marks=True, text="\n".join(lines))
 
 
-def random_document(rng: random.Random, lang: str, features: set[str] | None = None) -> tuple[str, list[SourceBlock]]:
+def random_document(
+    rng: random.Random, lang: str, features: set[str] | None = None, fonts: Fonts | None = None
+) -> tuple[str, list[SourceBlock]]:
     """ランダムな文書のTeXと、置いたブロックの一覧を返す。
 
     features（FEATURES のうち入れるもの）を渡すと、そのとおりに入れる（表なら1つ以上の節に表を置く）。
     渡さないときは、ときどきタイトル・著者・日付を置き、文中の装飾を混ぜる（表・図などは入れない）。
+    書体は fonts で決める（features の "fonts" は、呼ぶ側が random_fonts で選んで渡すための印）。
     """
     if features is None:
         features = {"decoration"} | ({"title"} if rng.random() < TITLE_RATE else set())
@@ -403,6 +464,7 @@ def random_document(rng: random.Random, lang: str, features: set[str] | None = N
         "two_column" in features,
         "page_number" in features,
         HEADER_TEXT[lang] if "header" in features else None,
+        fonts,
     )
     body = "\n\n".join(b.tex for b in blocks if b.tex)
     return head + body + "\n\\end{document}\n", blocks

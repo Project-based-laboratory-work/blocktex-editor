@@ -38,6 +38,7 @@ python -m pytest evaluation                                                     
 | `two_column` | 2段組 | 段ごとに分けた要素 | `columns` |
 | `page_number` | ページ番号 | `label="other"`（各ページの最後） | `has_page_number` |
 | `header` | ヘッダー（柱。ページの上の右寄せの文字） | `label="other"`（各ページの先頭） | `has_header` |
+| `fonts` | 書体（下の「書体を混ぜる」）。正解は変わらない | — | `font_ja` / `font_en` / `font_tt` / `fontenc` |
 
 ```bash
 # 1つの機能だけを、全文書に入れたデータセット（10件で約15秒）
@@ -47,6 +48,44 @@ python -m evaluation.make_dataset --out evaluation/data/synth_all --docs 40 --fe
 ```
 
 `--features` を指定しなければ、以前と同じ文書（ときどきタイトル、文中の装飾あり、表などは無し）になる。
+
+### 書体を混ぜる（PDF読み込みの許可リストの段階1）
+
+PDF の文字には書体の名前が入っているので、作り方を固定すると「書体が CMTT ならコード」のようなルールでも当たってしまう。
+`fonts` を入れた文書は、次から書体をランダムに選ぶ（[ai/CONSTRAINTS.md](../CONSTRAINTS.md) の許可リスト）。選んだものは tags に残るので、
+評価サイトの切り口（`font_en=times` など）で、どの書体で崩れたかが見られる。`fonts` を入れなかった文書の tags は `default` / `OT1`。
+
+| tags | 選ぶもの |
+|---|---|
+| `font_ja` | 和文: `default`・`ipaex`・`ipa`・`haranoaji`（dvipdfmx のマップを `\special{pdf:mapfile}` で切り替える） |
+| `font_en` | 欧文の本文: `default`・`lmodern`・`times`・`palatino`・`helvet`（本文をサンセリフに）・`bookman`・`charter`・`newcent`・`mathptmx`・`mathpazo` |
+| `font_tt` | 等幅: `default`・`courier` |
+| `fontenc` | `\usepackage[T1]{fontenc}` を付けたか（`T1` / `OT1`） |
+
+- 数式の書体が変わるのは `lmodern`・`mathptmx`・`mathpazo` だけ（数式OCR の学習書体と同じ CM 系）。ほかの本文の書体は数式を変えない
+- `newtxtext`・`inconsolata` は入っていない TeX Live があるので使わない（代わりに psnfss の `bookman`・`charter`・`newcent`・`courier`）
+- T1 は、本文の書体が T1 の Type1 書体を持つときだけ付ける（等幅は `courier` か `lmodern`）。cm-super が無い環境で CM を T1 で組むと、
+  名前の無いビットマップ書体（Type3）になり、合字などの文字が PDF から消えるため
+
+点数を出す用（test）と、ルールを直すときに見る用（dev）は seed を分ける。dev を見ながら直したルールを、dev で採点しないため。
+
+```bash
+python -m evaluation.make_dataset --out evaluation/data/fonts_dev  --docs 60 --features all --seed 1
+python -m evaluation.make_dataset --out evaluation/data/fonts_test --docs 60 --features all --seed 2
+```
+
+### 正解を確かめる（check_dataset.py）
+
+新しい書き方を足したら、正解が正しく付いたかを確かめる。どちらも 0 であるべきで、0 でなければ終了コード 1 になる。
+
+```bash
+python -m evaluation.check_dataset evaluation/data/fonts_dev            # 数だけ
+python -m evaluation.check_dataset evaluation/data/fonts_dev --images   # 正解の枠をページに重ねた PNG も（<データセット>/check/）
+```
+
+- **入らない文字**: どの正解の枠にも入らない文字（空白を除く）。目印の付け忘れ
+- **重なる文字**: 2つ以上の正解の枠に入る文字。目印の置き方のずれ
+- PNG は、正解の枠を青、入らない文字を赤、重なる文字を橙で囲む
 
 サイトで見る・サイトから評価を実行するときは、サーバーを `npm run dev` で起動してから `web/eval.html` を開く
 （Dockerのサーバーにはイメージの中に `ai/` が入っていないので、評価の窓口は使えない）。
@@ -72,7 +111,7 @@ cd server && npm run dev   # listening on :8080 と出たら web/eval.html を�
 - **正解は目印で作る**（色は使わない、チームの方針）。各ブロックの始まりと終わりに `\special{pdf:dest}` の目印を置き（[marks.py](marks.py)）、目印の間にある文字の位置を包む枠を正解の bbox にする（[ground_truth.py](ground_truth.py)）。ラベル・見出しレベルは文書を作ったときに分かっている。文中の装飾も、装飾した語の前後の目印から `runs` にする
   - 表・図・コードは、目印をブロックの上と下の別の行に置き、その間だけを集める。表・図は範囲の中の罫線・画像も枠に含める
   - 表の `cells`・揃え・罫線、数式の `tex`、コードの文字（字下げごと）は、PDFからではなく文書を作ったときの値を使う
-  - 数式は分数の分子・分母などがベースラインからずれるので、範囲を上下に 14pt 広げる
+  - 数式は分数の分子・分母などがベースラインからずれるので、範囲を上下に 18pt 広げる（14pt では `\int_{0}^{1}` の大きな積分記号が漏れ、24pt では隣の段落の文字が入った）
   - 2段組では、範囲を段ごとに分けてその段の文字だけを集める。段・ページをまたぐブロックは、段・ページごとの要素になる
   - ページ番号・ヘッダーは、フッター・ヘッダーに置いた目印（`pn<ページ>s` / `pn<ページ>e`、`hd<ページ>s` / `hd<ページ>e`）から `label="other"` にし、その文字はほかのブロックに入れない
   - 段をまたぐもの（タイトル、`table*` / `figure*`）は段で分けず、その文字もほかのブロックに入れない
