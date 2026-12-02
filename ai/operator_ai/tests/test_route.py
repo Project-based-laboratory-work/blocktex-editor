@@ -101,3 +101,33 @@ def test_math_box_grows_to_unread_second_line():
     grown = route.expand_math([para, math], image)[1]
     assert grown.bbox[3] >= 344 / 1000
     assert grown.bbox[1] <= 300 / 1000
+
+
+def test_garbled_symbolic_line_beside_text_is_math_but_code_is_not():
+    garbled = block(0.55, 0.3, 0.8, ["u(d')= oe (p,4)/+"], conf=0.42)  # 横に段落があり、別行立てに見えない
+    beside = block(0.1, 0.3, 0.5, ["本研究では、画像の文書をレイアウトとして確認した。"])
+    assert route.route_of(garbled, [beside, garbled]) == "math"
+    code = block(0.55, 0.3, 0.8, ["return (x+1);"], conf=0.3)
+    assert route.route_of(code, [beside, code]) == "code"
+
+
+def test_math_line_inside_paragraph_is_split_out():
+    lines = [Line("本研究では、画像の文書をレイアウトとして確認した。", (0.1, 0.30, 0.9, 0.32), 0.95),
+             Line("f(x)= x^2 + 1", (0.4, 0.34, 0.6, 0.36), 0.6),
+             Line("その結果、精度を改善した。", (0.1, 0.38, 0.6, 0.40), 0.95)]
+    para = Block(bbox=(0.1, 0.30, 0.9, 0.40), kind="text", route="text", lines=lines)
+    out = route.split_math_lines([para])
+    assert [(b.route, b.text) for b in out] == [("text", lines[0].text), ("math", lines[1].text), ("text", lines[2].text)]
+    assert out[1].bbox == (0.4, 0.34, 0.6, 0.36)
+    assert out[0].bbox[0] == 0.1 and out[0].bbox[2] == 0.9
+
+
+def test_page_border_does_not_swallow_unread_math():
+    image = np.full((1000, 800, 3), 60, np.uint8)  # ビューアの暗い背景
+    image[50:950, 100:700] = 255  # ページ（縁が墨になる）
+    image[400:420, 115:235] = 0  # ページの縁の近くの、OCR が読まなかった墨（太らせると縁に届く）
+    blobs = route._free_ink([], image, (30, 6))
+    hit = [b for b in blobs if b[0] <= 175 / 800 <= b[2] and b[1] <= 410 / 1000 <= b[3]]
+    assert len(hit) == 1
+    x0, y0, x1, y1 = hit[0]
+    assert y1 - y0 < 0.05  # ページの縁とつながって、ページの高さほどのかたまりにならない

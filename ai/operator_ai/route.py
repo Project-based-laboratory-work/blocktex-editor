@@ -25,6 +25,7 @@ import re
 import statistics
 from pathlib import Path
 
+from common.ir import Bbox
 from operator_ai.pipeline import Block, Line
 
 JAPANESE = re.compile(r"[぀-ヿ一-鿿]")
@@ -60,6 +61,11 @@ CODE_GAP_FACTOR = 1.5
 # 数式の箱を広げる：墨のかたまりまでのすき間の最大（行の高さの何倍か）と、取り込むかたまりの高さの最大（行の何行分か）
 MATH_EXPAND_GAP = 1.0
 MATH_MAX_PIECE_LINES = 3.0
+# 別行立てでなくても数式にする：日本語が少なく、記号がこの割合以上で、OCR の自信度が低い（数式を読み違えた文字の並び）
+MATH_GARBLED_SYMBOLS = 0.3
+# どのブロックにも入っていない墨を探す前に消す、長い直線の長さ（ページの幅・高さに対する割合）。
+# ページの縁（ビューアの背景との境目）が墨になり、太らせると数式とつながって大きなかたまりになるのを防ぐ。分数の線はこれより短い
+FREE_INK_MAX_RULE = 0.2
 # OCR が読まなかった数式とみなす墨のかたまりの高さの最小（行の何行分か。小さな汚れ・点を拾わないように）
 UNREAD_MATH_MIN_LINES = 0.6
 # 同じく幅の最小（行の高さの何倍か）。ページ番号（1〜3桁）を拾わないように
@@ -88,13 +94,9 @@ def column_of(block: Block, blocks: list[Block]) -> tuple[float, float]:
     return min(b.bbox[0] for b in texts), max(b.bbox[2] for b in texts)
 
 
-def is_display(block: Block, blocks: list[Block]) -> bool:
-    """別行立てか：段の左端から字下げされ、右端にも届かず、段の真ん中あたりにあり、同じ高さにほかの文字のブロックが無い
-    （段の幅は近くの段落の長さで変わるので、真ん中からのずれは大きめに許す）"""
-    left, right = column_of(block, blocks)
+def is_alone(block: Block, blocks: list[Block], left: float, right: float) -> bool:
+    """同じ高さ（段の中）に、ほかの文字のブロックが無いか"""
     x0, y0, x1, y1 = block.bbox
-    if x0 - left < CENTER_MIN_INDENT or right - x1 < CENTER_MIN_RIGHT or abs((x0 + x1) / 2 - (left + right) / 2) > CENTER_TOLERANCE:
-        return False
     for b in blocks:
         if b is block or b.kind != "text":
             continue
@@ -102,6 +104,16 @@ def is_display(block: Block, blocks: list[Block]) -> bool:
         if y_overlap > 0.5 * min(y1 - y0, b.bbox[3] - b.bbox[1]) and b.bbox[2] > left and b.bbox[0] < right:
             return False
     return True
+
+
+def is_display(block: Block, blocks: list[Block]) -> bool:
+    """別行立てか：段の左端から字下げされ、右端にも届かず、段の真ん中あたりにあり、同じ高さにほかの文字のブロックが無い
+    （段の幅は近くの段落の長さで変わるので、真ん中からのずれは大きめに許す）"""
+    left, right = column_of(block, blocks)
+    x0, y0, x1, y1 = block.bbox
+    if x0 - left < CENTER_MIN_INDENT or right - x1 < CENTER_MIN_RIGHT or abs((x0 + x1) / 2 - (left + right) / 2) > CENTER_TOLERANCE:
+        return False
+    return is_alone(block, blocks, left, right)
 
 
 def is_number_table(block: Block) -> bool:
@@ -129,6 +141,8 @@ def route_of(block: Block, blocks: list[Block]) -> str:
         return "text"
     if f["japanese"] < MAX_JAPANESE and f["code_lines"] >= CODE_MIN_LINES:
         return "code"
+    if f["japanese"] < MAX_JAPANESE and f["symbols"] >= MATH_GARBLED_SYMBOLS and low_conf:
+        return "math"
     return "text"
 
 
@@ -208,6 +222,9 @@ def _free_ink(blocks: list[Block], image, dilate: tuple[int, int]):
         x0, y0 = int(b.bbox[0] * width), int(b.bbox[1] * height)
         x1, y1 = int(np.ceil(b.bbox[2] * width)), int(np.ceil(b.bbox[3] * height))
         ink[max(0, y0 - 1):y1 + 1, max(0, x0 - 1):x1 + 1] = 0
+    long_h = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(2, int(width * FREE_INK_MAX_RULE))), np.uint8))
+    long_v = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(2, int(height * FREE_INK_MAX_RULE)), 1), np.uint8))
+    ink[(long_h > 0) | (long_v > 0)] = 0
     ink = cv2.dilate(ink, np.ones((max(1, dilate[1]), max(1, dilate[0])), np.uint8))
     n, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     return [(x / width, y / height, (x + w) / width, (y + h) / height) for x, y, w, h, _ in stats[1:n]]
@@ -260,9 +277,53 @@ def expand_math(blocks: list[Block], image) -> list[Block]:
     return out
 
 
+def _is_math_line(line: Line, block: Block) -> bool:
+    """段落の中の1行が、別行立ての数式らしいか：段落の左端から字下げされ、右端にも届かず、
+    日本語が少なく、記号が多いか OCR の自信度が低い"""
+    x0, _, x1, _ = line.bbox
+    if x0 - block.bbox[0] < CENTER_MIN_INDENT or block.bbox[2] - x1 < CENTER_MIN_RIGHT:
+        return False
+    f = features(Block(bbox=line.bbox, kind="text", route="text", lines=[line]))
+    if not f["text"] or NUMBER.match(f["text"]) or CAPTION.match(line.text):
+        return False
+    low_conf = f["confidence"] is not None and f["confidence"] < MATH_MAX_CONFIDENCE
+    return f["japanese"] < MAX_JAPANESE and (f["symbols"] >= MATH_MIN_SYMBOLS or low_conf)
+
+
+def split_math_lines(blocks: list[Block]) -> list[Block]:
+    """OCR が段落に混ぜて読んだ別行立ての数式の行を、段落から切り出す（段落の上・数式・段落の下の3つに分ける）"""
+    out = []
+    for b in blocks:
+        lines = b.lines or []
+        if b.route != "text" or len(lines) < 2:
+            out.append(b)
+            continue
+        flags = [_is_math_line(ln, b) for ln in lines]
+        if not any(flags) or all(flags):
+            out.append(b)
+            continue
+        k = 0
+        while k < len(lines):
+            j = k
+            while j < len(lines) and flags[j] == flags[k]:
+                j += 1
+            part = lines[k:j]
+            box = _union_box([ln.bbox for ln in part])
+            if not flags[k]:
+                box = (b.bbox[0], box[1], b.bbox[2], box[3])  # 段落の切れ端は段落の左右の端のまま
+            out.append(Block(bbox=box, kind="text", route="math" if flags[k] else "text", label=b.label, lines=part))
+            k = j
+    return out
+
+
+def _union_box(boxes: list[Bbox]) -> Bbox:
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
 def assign_routes(blocks: list[Block], image=None) -> list[Block]:
     """route="text" のブロックを text / code / math に分け、コード・数式の切れ端をまとめる（ほかの route はそのまま）。
     image（RGB の numpy 配列）を渡すと、数式の箱を OCR が読めなかった墨まで広げる"""
+    blocks = split_math_lines(blocks)
     routed = []
     for b in blocks:
         if b.route == "text":
