@@ -9,6 +9,7 @@
 --features で文書に入れるもの（synth_doc.FEATURES）を選び、--rate でそれぞれを入れる文書の割合を決める。
 入れたかどうかは tags（has_table など）に残すので、評価で「表がある文書」「無い文書」に分けて比べられる。
 fonts を選ぶと、その文書の書体（和文・欧文・等幅・T1 fontenc）を tags（font_ja など）に残す。
+layout を選ぶと、文書クラス・エンジン・用紙・向き・文字サイズ・余白を tags（cls / engine など）に残す。
 
 出力:
     <out>/manifest.json               全ケースの一覧と tags（評価で「英語だけ」などに分けて集計するのに使う）
@@ -26,10 +27,16 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
+import pymupdf
+
 from common.ir import save_ir
 from evaluation.ground_truth import build_ground_truth, compile_tex
 from evaluation.images import SITE_DPI, render_pages
-from evaluation.synth_doc import FEATURES, Fonts, document_files, random_document, random_fonts
+from evaluation.marks import read_marks
+from evaluation.synth_doc import FEATURES, Fonts, Layout, SourceBlock, document_files, random_document, random_fonts, random_layout
+
+# 正解の範囲の幅（ground_truth.py の BASELINE_TOLERANCE・MATH_TOLERANCE）を決めたときの、本文の文字の大きさの上限(pt)
+REFERENCE_EM = 12.0
 
 # 機能ごとの tags の名前（入れたかどうか）。two_column だけは段の数にする
 FEATURE_TAGS = {
@@ -44,17 +51,45 @@ FEATURE_TAGS = {
 }
 
 
+def measure_column_widths(pdf_path: str, blocks: list[SourceBlock]) -> None:
+    """折り返す列の正解の列幅を、コンパイルしたPDFで測って入れる（layout の文書）。
+    列幅は、見出しのセルの両端の目印（cw{id}s / cw{id}e）の間に、左右の余白（\\tabcolsep。ページの頭の目印 tcs / tce で測る）を足し、
+    ページの幅で割った値（エディタ web/src/tex.ts と同じ決まり）。文書クラスの拡大（\\mag）や用紙の違いも、測るのでそのまま入る"""
+    targets = [b for b in blocks if b.measured_wrap_col is not None]
+    if not targets:
+        return
+    marks = read_marks(pdf_path)
+    tabcolsep = marks["tce"].x - marks["tcs"].x
+    with pymupdf.open(pdf_path) as doc:
+        page_widths = [page.rect.width for page in doc]
+    for block in targets:
+        start, end = marks[f"cw{block.id}s"], marks[f"cw{block.id}e"]
+        width = (end.x - start.x + 2 * tabcolsep) / page_widths[start.page - 1]
+        block.col_widths = [round(width, 4) if c == block.measured_wrap_col else None for c in range(len(block.col_widths))]
+
+
+def document_scale(pdf_path: str) -> float:
+    """正解の範囲（ベースラインからの幅）を広げる倍率。本文の文字が 12pt より大きい文書（ページの頭の目印 ems / eme で
+    1em を測る）だけ、その比率で広げる。12pt 以下と、目印の無い文書（layout を使わない文書）は 1"""
+    marks = read_marks(pdf_path)
+    if "ems" not in marks or "eme" not in marks:
+        return 1.0
+    return max(1.0, (marks["eme"].x - marks["ems"].x) / REFERENCE_EM)
+
+
 def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] | None = None, enabled: set[str] | None = None) -> dict:
     """1ケース分を case_dir に作り、そのケースの tags を返す。コンパイルに失敗したら subprocess.CalledProcessError。
     features はこの文書に入れるもの（None なら synth_doc の既定）。enabled はデータセット全体で選んだもので、
     その分の tags（has_table など）を付ける"""
     fonts = random_fonts(rng) if features is not None and "fonts" in features else None
-    tex, blocks = random_document(rng, lang, features, fonts)
     two_column = features is not None and "two_column" in features
+    layout = random_layout(rng, lang, two_column) if features is not None and "layout" in features else None
+    tex, blocks = random_document(rng, lang, features, fonts, layout)
     case_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:  # .aux や .log などは、ここに出して最後に消す
-        pdf = compile_tex(tex, Path(tmp), document_files(blocks))
-        doc = build_ground_truth(str(pdf), blocks, source="input.pdf", two_column=two_column)
+        pdf = compile_tex(tex, Path(tmp), document_files(blocks), layout.engine if layout else "uplatex")
+        measure_column_widths(str(pdf), blocks)
+        doc = build_ground_truth(str(pdf), blocks, source="input.pdf", two_column=two_column, scale=document_scale(str(pdf)))
         shutil.copy(pdf, case_dir / "input.pdf")
     render_pages(str(case_dir / "input.pdf"), case_dir, SITE_DPI)
     (case_dir / "source.tex").write_text(tex, encoding="utf-8")
@@ -72,6 +107,9 @@ def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] 
             tags["columns"] = 2 if two_column else 1
         elif feature == "fonts":
             tags.update((fonts or Fonts()).tags())  # 書体を混ぜなかった文書は既定の書体
+        elif feature == "layout":
+            # 組版を変えなかった文書は jsarticle・uplatex・A4（文字サイズは本文から分からないので "-"）
+            tags.update(layout.tags() if layout else {**Layout().tags(), "font_size": "-", "margin": "-"})
         elif feature not in ("title", "decoration"):
             tags[FEATURE_TAGS[feature]] = feature in (features or set())
     return tags

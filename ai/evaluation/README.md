@@ -39,6 +39,7 @@ python -m pytest evaluation                                                     
 | `page_number` | ページ番号 | `label="other"`（各ページの最後） | `has_page_number` |
 | `header` | ヘッダー（柱。ページの上の右寄せの文字） | `label="other"`（各ページの先頭） | `has_header` |
 | `fonts` | 書体（下の「書体を混ぜる」）。正解は変わらない | — | `font_ja` / `font_en` / `font_tt` / `fontenc` |
+| `layout` | 文書クラス・エンジン・用紙・向き・文字サイズ・余白（下の「組版を変える」） | — | `cls` / `engine` / `paper` / `orientation` / `font_size` / `margin` |
 
 ```bash
 # 1つの機能だけを、全文書に入れたデータセット（10件で約15秒）
@@ -74,6 +75,39 @@ python -m evaluation.make_dataset --out evaluation/data/fonts_dev  --docs 60 --f
 python -m evaluation.make_dataset --out evaluation/data/fonts_test --docs 60 --features all --seed 2
 ```
 
+### 組版を変える（PDF読み込みの許可リストの段階2）
+
+`layout` を入れた文書は、文書クラスとエンジンの組み合わせを選び、用紙・向き・文字サイズ・余白をランダムに選ぶ。
+2段組は今までどおり `two_column` で決める。`layout` を入れなかった文書の tags は `jsarticle` / `uplatex` / `a4`（文字サイズ・余白は `-`）。
+
+| 文書クラス | エンジン |
+|---|---|
+| `jsarticle` | `uplatex`・`platex` |
+| `bxjsarticle` | `uplatex`・`lualatex` |
+| `jlreq` | `uplatex`・`lualatex` |
+| `ltjsarticle` | `lualatex` |
+| `article`（英語の文書だけ） | `pdflatex`（英語の文書だけ）・`lualatex` |
+
+- 用紙は A4・A5・B5・レター、2割を横向き。文字サイズは 9〜14pt（article は 10〜12pt）。余白は geometry の既定・15mm・30mm
+- 1行（2段組なら1段）の文字数が20字、1ページの行数が26行に届かない組み合わせは選び直す（表が段からはみ出す・ページより長くなるなど、組版が壊れるため）
+- 目印の命令はエンジンで変える（dvipdfmx の `\special{pdf:dest}`、LuaLaTeX の `\pdfextension dest`、pdfLaTeX の `\pdfdest`）。名前と読み方は同じ
+- コンパイルは `compile_tex(..., engine=...)`。uplatex / platex は dvipdfmx（`-C 0x0010`）でPDFにする
+- 和文の書体（`fonts`）は、dvipdfmx ならマップ、LuaLaTeX なら `luatexja-preset` で切り替える
+- 文書クラスごとの癖への対応:
+  - jsarticle は文字サイズで文書全体を拡大する（`\mag`。9pt で 0.913 倍、14pt で 1.44 倍）ので、geometry に `truedimen` を付ける（付けないと用紙まで拡大される）
+  - bxjsarticle は geometry をクラスが読み込むので、用紙・向きはクラスのオプション、余白は `\geometry` で渡す（`\geometry` で後から向きを変えると本文がページからはみ出す）
+  - article は `\maketitle` のページに番号を出すので、`layout` の文書では `plain` なども空にする
+- 折り返す列（`p{}`）は、行の幅に対する割合（`0.4\linewidth`、2段組の段の中は `0.45\linewidth`）。正解の列幅は計算せず、**コンパイルしたPDFで測る**。
+  見出しのセルの両端に目印 `cw{番号}s` / `cw{番号}e` を置き、その間に左右の `\tabcolsep` を足してページの幅で割る。`\mag` や用紙の違いもそのまま入る
+- `\tabcolsep` と 1em は、1ページ目を出力するときにページの左上に重ねた目印（`tcs` / `tce`、`ems` / `eme`）で測る（`atbegshi`）。本文に置くと、2段組の `\maketitle` が次のページから始まってしまう
+- 本文の文字が 12pt より大きい文書は、正解の範囲（ベースラインからの幅）をその比率で広げる（`build_ground_truth` の `scale`）。14pt の jsarticle では、数式の積分記号が18ptの範囲から漏れたため
+- LuaLaTeX の日本語（ltjsarticle、bxjsarticle・jlreq の lualatex）には `texlive-luatex`（`luatexbase.sty`）が要る。無い環境ではコンパイルに失敗して飛ばされる
+
+```bash
+python -m evaluation.make_dataset --out evaluation/data/layout_dev  --docs 80 --features all --seed 1
+python -m evaluation.make_dataset --out evaluation/data/layout_test --docs 80 --features all --seed 2
+```
+
 ### 正解を確かめる（check_dataset.py）
 
 新しい書き方を足したら、正解が正しく付いたかを確かめる。どちらも 0 であるべきで、0 でなければ終了コード 1 になる。
@@ -86,6 +120,7 @@ python -m evaluation.check_dataset evaluation/data/fonts_dev --images   # 正解
 - **入らない文字**: どの正解の枠にも入らない文字（空白を除く）。目印の付け忘れ
 - **重なる文字**: 2つ以上の正解の枠に入る文字。目印の置き方のずれ
 - PNG は、正解の枠を青、入らない文字を赤、重なる文字を橙で囲む
+- 文字の無いページ（白紙のページができたなど）の数も出す。図だけのページもありうるので、終了コードには入れない
 
 サイトで見る・サイトから評価を実行するときは、サーバーを `npm run dev` で起動してから `web/eval.html` を開く
 （Dockerのサーバーにはイメージの中に `ai/` が入っていないので、評価の窓口は使えない）。

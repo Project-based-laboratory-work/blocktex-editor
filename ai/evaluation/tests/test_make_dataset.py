@@ -1,10 +1,15 @@
 import json
 import random
+import shutil
 
-from common.ir import load_ir
+import pymupdf
+
+from common.ir import load_ir, validate
+from evaluation.ground_truth import build_ground_truth, compile_tex
+from evaluation.synth_doc import Layout, document_files, random_document
 import pytest
 
-from evaluation.make_dataset import main, make_case, parse_features
+from evaluation.make_dataset import document_scale, main, make_case, measure_column_widths, parse_features
 
 
 def test_make_case_writes_files(has_tex, tmp_path):
@@ -56,3 +61,48 @@ def test_fonts_become_tags(has_tex, tmp_path):
         assert {"font_ja", "font_en", "font_tt", "fontenc"} <= set(tags)
         tex = (out / "cases" / case["id"] / "source.tex").read_text(encoding="utf-8")
         assert (r"\usepackage[T1]{fontenc}" in tex) == (tags["fontenc"] == "T1")
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        Layout(cls="jsarticle", engine="uplatex", paper="a5", size="11pt"),
+        Layout(cls="jlreq", engine="uplatex", paper="letter", landscape=True, size="14pt", margin="15mm"),
+        Layout(cls="article", engine="pdflatex", paper="b5", size="12pt"),
+    ],
+)
+def test_layout_compiles_and_measures(has_tex, tmp_path, layout):
+    if shutil.which(layout.engine) is None:
+        pytest.skip(f"{layout.engine} が無い")
+    for seed in range(100):  # 折り返す列のある表が出る文書を探す
+        tex, blocks = random_document(random.Random(seed), "en", {"table"}, None, layout)
+        if any(b.measured_wrap_col is not None for b in blocks):
+            break
+    pdf = compile_tex(tex, tmp_path, document_files(blocks), layout.engine)
+    measure_column_widths(str(pdf), blocks)
+    table = next(b for b in blocks if b.measured_wrap_col is not None)
+    width = table.col_widths[table.measured_wrap_col]
+    assert 0.05 < width < 0.6 and sum(w is not None for w in table.col_widths) == 1
+    doc = build_ground_truth(str(pdf), blocks, source="input.pdf", scale=document_scale(str(pdf)))
+    assert validate(doc) == []
+    with pymupdf.open(pdf) as d:
+        assert round(d[0].rect.width) in {420, 595, 499, 612, 708, 728, 792}  # 用紙の大きさが変わっている
+
+
+def test_document_scale(has_tex, tmp_path):
+    big = Layout(cls="jsarticle", engine="uplatex", size="14pt")  # \mag で 1.44 倍（本文は 14.4pt）
+    tex, blocks = random_document(random.Random(0), "ja", set(), None, big)
+    assert document_scale(str(compile_tex(tex, tmp_path, document_files(blocks)))) == pytest.approx(1.2, abs=0.01)  # 14.4pt ÷ 12pt
+    plain, plain_blocks = random_document(random.Random(0), "ja")
+    other = tmp_path / "plain"
+    other.mkdir()
+    assert document_scale(str(compile_tex(plain, other, document_files(plain_blocks)))) == 1.0  # 目印の無い文書
+
+
+def test_layout_becomes_tags(has_tex, tmp_path):
+    out = tmp_path / "synth_layout"
+    main(["--out", str(out), "--docs", "2", "--features", "layout", "--rate", "1", "--langs", "en"])
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cases"], "どの文書もコンパイルできなかった"
+    for case in manifest["cases"]:
+        assert {"cls", "engine", "paper", "orientation", "font_size", "margin"} <= set(case["tags"])

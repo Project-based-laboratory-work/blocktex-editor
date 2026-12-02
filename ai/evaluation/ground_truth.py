@@ -222,30 +222,43 @@ COMPILE_COMMANDS = [
     ["uplatex", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"],
     ["dvipdfmx", "-q", "-C", "0x0010", "doc.dvi"],
 ]
+# DVI を出すエンジン（あとで dvipdfmx で PDF にする）。それ以外（lualatex / pdflatex）は直接 PDF を出す
+DVI_ENGINES = {"uplatex", "platex"}
 
 
-def compile_tex(tex: str, work_dir: Path, files: dict[str, bytes] | None = None) -> Path:
+def compile_commands(engine: str = "uplatex") -> list[list[str]]:
+    """エンジンごとのコンパイルの命令"""
+    if engine not in DVI_ENGINES:
+        return [[engine, "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]]
+    return [[engine, *COMPILE_COMMANDS[0][1:]], COMPILE_COMMANDS[1]]
+
+
+def compile_tex(tex: str, work_dir: Path, files: dict[str, bytes] | None = None, engine: str = "uplatex") -> Path:
     """TeXを work_dir/doc.tex に書いて PDF にし、PDF のパスを返す。失敗したら subprocess.CalledProcessError。
-    files（図の画像など）も work_dir に置く。画像は dvipdfmx が大きさを知れるように extractbb で .xbb を作る"""
+    files（図の画像など）も work_dir に置く。画像は dvipdfmx が大きさを知れるように extractbb で .xbb を作る。
+    engine は uplatex / platex（＋ dvipdfmx）、lualatex、pdflatex"""
     for name, data in (files or {}).items():
         (work_dir / name).write_bytes(data)
-        if name.lower().endswith((".png", ".jpg", ".jpeg")):
+        if engine in DVI_ENGINES and name.lower().endswith((".png", ".jpg", ".jpeg")):
             subprocess.run(["extractbb", name], cwd=work_dir, check=True, capture_output=True, timeout=60)
     (work_dir / "doc.tex").write_text(tex, encoding="utf-8")
-    for command in COMPILE_COMMANDS:
-        subprocess.run(command, cwd=work_dir, check=True, capture_output=True, timeout=120)
+    for command in compile_commands(engine):
+        # LuaLaTeX は初回に書体の一覧（キャッシュ）を作るので長めに待つ
+        subprocess.run(command, cwd=work_dir, check=True, capture_output=True, timeout=600 if engine == "lualatex" else 120)
     return work_dir / "doc.pdf"
 
 
-def block_regions(block: SourceBlock, start: Mark, end: Mark, pages: list[Page], two_column: bool) -> list[Region]:
+def block_regions(
+    block: SourceBlock, start: Mark, end: Mark, pages: list[Page], two_column: bool, scale: float = 1.0
+) -> list[Region]:
     """ブロックの範囲を、ページ（2段組なら段）ごとに分ける。始まりの段は目印の高さから下の端まで、
-    終わりの段は上の端から目印の高さまで、間の段は丸ごと"""
+    終わりの段は上の端から目印の高さまで、間の段は丸ごと。scale は文字の大きさに合わせて範囲の幅を広げる倍率"""
     if block.own_line_marks:
         tolerance = 0.0   # 目印はブロックの上と下の別の行にあるので、広げると隣のキャプションなどが入る
     elif block.label == "math":
-        tolerance = MATH_TOLERANCE
+        tolerance = MATH_TOLERANCE * scale
     else:
-        tolerance = BASELINE_TOLERANCE
+        tolerance = BASELINE_TOLERANCE * scale
 
     if not two_column or block.full_width:
         return [
@@ -305,7 +318,9 @@ def clip_continuations(regions: dict[int, list[Region]], pages: list[Page]) -> N
 PAGE_MARK = re.compile(r"^(pn|hd)(\d+)s$")
 
 
-def build_ground_truth(pdf_path: str, blocks: list[SourceBlock], source: str, two_column: bool = False) -> IRDocument:
+def build_ground_truth(
+    pdf_path: str, blocks: list[SourceBlock], source: str, two_column: bool = False, scale: float = 1.0
+) -> IRDocument:
     """目印付きのPDFから、正解のラベル付きIRを作る。要素はブロックを置いた順（＝読み順）に並ぶ。
     ページ（2段組なら段）をまたぐブロックは、ページ・段ごとの要素に分ける。ページ番号は各ページの最後に置く。"""
     marks = read_marks(pdf_path)
@@ -329,14 +344,14 @@ def build_ground_truth(pdf_path: str, blocks: list[SourceBlock], source: str, tw
     for block in blocks:
         start, end = marks.get(f"b{block.id}s"), marks.get(f"b{block.id}e")
         if block.full_width and start is not None and end is not None:
-            for region in block_regions(block, start, end, pages, two_column):
+            for region in block_regions(block, start, end, pages, two_column, scale):
                 reserved |= {id(g) for g in region_glyphs(glyphs, region)}
     body_glyphs = [g for g in glyphs if id(g) not in reserved]
     full_width_glyphs = glyphs  # 段をまたぐブロック自身は、取り分ける前の文字から集める
 
     # ブロックごとの範囲。ページをまたぐブロックの続きの範囲は、ほかのブロックと重ならないように縮める
     regions_of = {
-        block.id: block_regions(block, marks[f"b{block.id}s"], marks[f"b{block.id}e"], pages, two_column)
+        block.id: block_regions(block, marks[f"b{block.id}s"], marks[f"b{block.id}e"], pages, two_column, scale)
         for block in blocks
         if not block.full_width and f"b{block.id}s" in marks and f"b{block.id}e" in marks
     }
@@ -356,7 +371,7 @@ def build_ground_truth(pdf_path: str, blocks: list[SourceBlock], source: str, tw
         # 範囲ごとの枠。何も無い範囲（段の切れ目に目印だけがあるなど）は捨てる
         boxed = [
             (region, box)
-            for region in regions_of.get(block.id) or block_regions(block, start, end, pages, two_column)
+            for region in regions_of.get(block.id) or block_regions(block, start, end, pages, two_column, scale)
             if (box := region_bbox(source_glyphs, region, graphics if uses_graphics else None)) is not None
         ]
         for region, box in boxed:
