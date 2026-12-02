@@ -39,9 +39,10 @@
 
 **ラベル付きIR（[common/ir.py](../common/ir.py) の `IRDocument`）だけ。** 新しい形は作らない。
 
-- 1画像 ＝ 1ページ。`extractor="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
+- 1画像 ＝ 1ページ。`extractor="operator"`・`structurer="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
 - `elements` は読み順
 - 後ろはこれまでと同じ：`common/blocks.py` でエディタ用JSONにし、`common/figures.py` で図を切り抜く
+- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（`table_element` の `model`・`reader` は包む側で1回だけ読み込む）
 
 | route | IR に書くもの | モデルを呼ばなかった・失敗したとき |
 |---|---|---|

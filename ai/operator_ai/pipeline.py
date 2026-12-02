@@ -11,7 +11,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from common.ir import Bbox, Kind, Label
 
@@ -50,6 +50,25 @@ class Block:
     @property
     def text(self) -> str | None:
         return None if self.lines is None else "\n".join(line.text for line in self.lines)
+
+
+@dataclass
+class TextBlock:
+    """文字のモデル（chihiro）に渡す1ブロック（DESIGN.md「文字のモデル」の案）"""
+
+    bbox: Bbox
+    lines: list[Line]  # OCR の行（上から順）
+    code: bool  # ② オペレータがコードと決めたブロックか
+
+
+@dataclass
+class TextResult:
+    """文字のモデルが返す1ブロック分（DESIGN.md「文字のモデル」の案）。渡した TextBlock と同じ順"""
+
+    lines: list[str]  # 整えた後の行。渡した lines と同じ数・同じ順
+    label: Label | None = None
+    level: int | None = None  # label="heading" のときだけ
+    bold: Any = None  # 太字のモデルの BoxResult（bold・lines[].bbox・lines[].bold を見る）。呼ばなかったら None
 
 
 @dataclass
