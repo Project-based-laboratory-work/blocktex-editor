@@ -4,9 +4,11 @@
     python -m evaluation.make_dataset --out evaluation/data/synth_v1 --docs 20
     python -m evaluation.make_dataset --out evaluation/data/synth_all --docs 40 --features all            # 全部入り（各機能は半分くらいの文書に）
     python -m evaluation.make_dataset --out evaluation/data/synth_table --docs 20 --features table --rate 1  # 全文書に表
+    python -m evaluation.make_dataset --out evaluation/data/fonts_dev --docs 40 --features all --seed 1      # 書体も混ぜる（段階1）
 
 --features で文書に入れるもの（synth_doc.FEATURES）を選び、--rate でそれぞれを入れる文書の割合を決める。
 入れたかどうかは tags（has_table など）に残すので、評価で「表がある文書」「無い文書」に分けて比べられる。
+fonts を選ぶと、その文書の書体（和文・欧文・等幅・T1 fontenc）を tags（font_ja など）に残す。
 
 出力:
     <out>/manifest.json               全ケースの一覧と tags（評価で「英語だけ」などに分けて集計するのに使う）
@@ -27,7 +29,7 @@ from pathlib import Path
 from common.ir import save_ir
 from evaluation.ground_truth import build_ground_truth, compile_tex
 from evaluation.images import SITE_DPI, render_pages
-from evaluation.synth_doc import FEATURES, document_files, random_document
+from evaluation.synth_doc import FEATURES, Fonts, document_files, random_document, random_fonts
 
 # 機能ごとの tags の名前（入れたかどうか）。two_column だけは段の数にする
 FEATURE_TAGS = {
@@ -46,7 +48,8 @@ def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] 
     """1ケース分を case_dir に作り、そのケースの tags を返す。コンパイルに失敗したら subprocess.CalledProcessError。
     features はこの文書に入れるもの（None なら synth_doc の既定）。enabled はデータセット全体で選んだもので、
     その分の tags（has_table など）を付ける"""
-    tex, blocks = random_document(rng, lang, features)
+    fonts = random_fonts(rng) if features is not None and "fonts" in features else None
+    tex, blocks = random_document(rng, lang, features, fonts)
     two_column = features is not None and "two_column" in features
     case_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:  # .aux や .log などは、ここに出して最後に消す
@@ -67,6 +70,8 @@ def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] 
     for feature in sorted(enabled or set()):
         if feature == "two_column":
             tags["columns"] = 2 if two_column else 1
+        elif feature == "fonts":
+            tags.update((fonts or Fonts()).tags())  # 書体を混ぜなかった文書は既定の書体
         elif feature not in ("title", "decoration"):
             tags[FEATURE_TAGS[feature]] = feature in (features or set())
     return tags

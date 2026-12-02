@@ -45,3 +45,14 @@ def test_features_become_tags(has_tex, tmp_path):
         assert case["tags"]["has_table"] is True and case["tags"]["columns"] == 2
         gt = load_ir(str(out / "cases" / case["id"] / "gt.labeled.json"), check=True)
         assert any(el.label == "table" for page in gt.pages for el in page.elements)
+
+
+def test_fonts_become_tags(has_tex, tmp_path):
+    out = tmp_path / "synth_fonts"
+    main(["--out", str(out), "--docs", "4", "--features", "fonts", "--rate", "1", "--seed", "3"])
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    for case in manifest["cases"]:
+        tags = case["tags"]
+        assert {"font_ja", "font_en", "font_tt", "fontenc"} <= set(tags)
+        tex = (out / "cases" / case["id"] / "source.tex").read_text(encoding="utf-8")
+        assert (r"\usepackage[T1]{fontenc}" in tex) == (tags["fontenc"] == "T1")

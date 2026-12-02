@@ -2,7 +2,9 @@ import random
 
 import pytest
 
-from evaluation.synth_doc import FEATURES, HEADING_COMMANDS, figure_blocks, preamble, random_document, table_blocks, title_blocks
+from evaluation.synth_doc import (
+    FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, figure_blocks, preamble, random_document, random_fonts, table_blocks, title_blocks,
+)
 
 
 def test_every_block_has_start_and_end_marks():
@@ -99,3 +101,28 @@ def test_header_in_preamble():
     head = preamble(header="Evaluation document")
     assert r"\mk{hd\thepage s}Evaluation document\mk{hd\thepage e}" in head
     assert r"\pagestyle{empty}" not in head
+
+
+def test_fonts_in_preamble():
+    head = preamble(fonts=Fonts(ja="ipaex", text="times", mono="courier", t1=True))
+    assert r"\usepackage[T1]{fontenc}" in head and r"\usepackage{times}" in head and r"\usepackage{courier}" in head
+    assert r"\special{pdf:mapfile uptex-ipaex.map}" in head
+    assert head.index(r"\usepackage{times}") < head.index(r"\begin{document}")
+    assert preamble(fonts=Fonts()) == preamble()  # 既定の書体なら何も足さない
+    assert Fonts(text="lmodern", t1=True).tags() == {"font_ja": "default", "font_en": "lmodern", "font_tt": "default", "fontenc": "T1"}
+
+
+def test_random_fonts_only_uses_t1_with_type1_fonts():
+    fonts = [random_fonts(random.Random(seed)) for seed in range(200)]
+    assert {f.text for f in fonts} == set(TEXT_FONTS) and any(f.t1 for f in fonts) and any(f.ja != "default" for f in fonts)
+    for f in fonts:
+        if f.t1:
+            # cm-super が無いと、CM を T1 で組んだ文字は名前の無いビットマップ書体になるので組み合わせない
+            assert TEXT_FONTS[f.text][1] and (f.mono == "courier" or f.text == "lmodern")
+
+
+def test_fonts_do_not_change_the_content():
+    a = random_document(random.Random(5), "en", {"table", "fonts"})
+    b = random_document(random.Random(5), "en", {"table", "fonts"}, Fonts(text="times"))
+    assert a[0].split(r"\begin{document}")[1] == b[0].split(r"\begin{document}")[1]
+    assert r"\usepackage{times}" in b[0] and r"\usepackage{times}" not in a[0]
