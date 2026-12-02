@@ -1,7 +1,7 @@
-# オペレータが返すもの・係との受け渡し（設計・案）
+# オペレータが返すもの・モデルとの受け渡し（設計・案）
 
-**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。ほかの係は、各係の担当が設計を始めるための叩き台。chihiro・ikumi とはまだ合意していない。**
-型は [pipeline.py](pipeline.py)。関数の名前・置き場所は各係の担当が決めてよい。**渡すもの・返すもの・決めごと**が合っていれば、オペレータ側で合わせる。
+**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。ほかのモデルは、各モデルの担当が設計を始めるための叩き台。chihiro・ikumi とはまだ合意していない。**
+型は [pipeline.py](pipeline.py)。関数の名前・置き場所は各モデルの担当が決めてよい。**渡すもの・返すもの・決めごと**が合っていれば、オペレータ側で合わせる。
 
 ## 全体
 
@@ -10,29 +10,29 @@
  → ① オペレータ（ページ単位。画像全体を見て OCR と設定を選ぶ。学習版 train.py）
  → ① が選んだ OCR で読む ＋ レイアウト解析（tesseract:up2 で固定。ブロック・行・座標）
  → ② オペレータ（ブロック単位。ルール。ブロックごとに回す先 route を決める）
-      ├ text   → 文字の係（chihiro）→ 太字の係（bold_detector、chihiro）
-      ├ code   → 文字の係（chihiro。字下げの空白を戻す）
-      ├ table  → 表の係（ikumi の image_table）
-      ├ math   → 数式の係（ikumi の math_ocr）
-      └ figure → 係は呼ばない（IR に bbox だけ書く。切り抜きは後ろの common/figures.py）
- → オペレータが各係の結果を IR に書く
+      ├ text   → 文字のモデル（chihiro）→ 太字のモデル（bold_detector、chihiro）
+      ├ code   → 文字のモデル（chihiro。字下げの空白を戻す）
+      ├ table  → 表のモデル（ikumi の image_table）
+      ├ math   → 数式のモデル（ikumi の math_ocr）
+      └ figure → モデルは呼ばない（IR に bbox だけ書く。切り抜きは後ろの common/figures.py）
+ → オペレータが各モデルの結果を IR に書く
  → ラベル付きIR
 ```
 
 | 担当 | 作るもの |
 |---|---|
-| natsuko | ① オペレータ、レイアウト解析、② オペレータ（振り分け・各係を呼ぶ・IR に書く） |
-| chihiro | 文字の係（コードを含む）、太字の係 |
-| ikumi | 表の係、数式の係（今あるモデル。呼べる形と学習済みの重みをもらう） |
+| natsuko | ① オペレータ、レイアウト解析、② オペレータ（振り分け・各モデルを呼ぶ・IR に書く） |
+| chihiro | 文字のモデル（コードを含む）、太字のモデル |
+| ikumi | 表のモデル、数式のモデル（今あるモデル。呼べる形と学習済みの重みをもらう） |
 
-## 全部の係に共通の決めごと
+## 全部のモデルに共通の決めごと
 
 - **座標はどれも 0〜1 の `bbox` `(x0, y0, x1, y1)`、左上原点**（IR と同じ。px に戻すときは `common.ir.denormalize_bbox`）
-- **画像は元の大きさのまま渡す。** 係が自分で切り抜く（太字・文字）か、オペレータが切り抜いて渡す（表・数式）。どちらかは係ごとに下に書く
-- **返り値は、渡したものと同じ数・同じ順。** 係はブロックをまとめたり、分けたり、並べ替えたりしない（ブロックの切り方と読み順はレイアウト解析と ② オペレータが決める）
+- **画像は元の大きさのまま渡す。** モデルが自分で切り抜く（太字・文字）か、オペレータが切り抜いて渡す（表・数式）。どちらかはモデルごとに下に書く
+- **返り値は、渡したものと同じ数・同じ順。** モデルはブロックをまとめたり、分けたり、並べ替えたりしない（ブロックの切り方と読み順はレイアウト解析と ② オペレータが決める）
 - **推測で埋めない。** 分からないところは `None` を返す。オペレータは `None` の項目を IR に書かない
-- **IR に書くのはオペレータ。** 係は IR を作らない・ファイルを書かない（表の係は今 `Element` を返すので、それはそのまま使う）
-- **係の中でエラーが起きても、ページ全体は止めない。** オペレータが例外を受け止め、そのブロックは「係を呼ばなかったとき」と同じものを書き、IR の `params["errors"]` に残す
+- **IR に書くのはオペレータ。** モデルは IR を作らない・ファイルを書かない（表のモデルは今 `Element` を返すので、それはそのまま使う）
+- **モデルの中でエラーが起きても、ページ全体は止めない。** オペレータが例外を受け止め、そのブロックは「モデルを呼ばなかったとき」と同じものを書き、IR の `params["errors"]` に残す
 
 ## オペレータが返すもの
 
@@ -42,28 +42,28 @@
 - `elements` は読み順
 - 後ろはこれまでと同じ：`common/blocks.py` でエディタ用JSONにし、`common/figures.py` で図を切り抜く
 
-| route | IR に書くもの | 係を呼ばなかった・失敗したとき |
+| route | IR に書くもの | モデルを呼ばなかった・失敗したとき |
 |---|---|---|
 | text | `kind="text"`・`text`（行は `"\n"`）・`label`・`level`（見出し）・`bold`・`runs` | OCR の文字のまま、`label` なし |
 | code | `kind="text"`・`label="code"`・`text`（行頭の空白を保つ） | OCR の文字のまま、`label="code"` |
-| table | 表の係が返した `Element`（`kind="table"`・`label="table"`・`cells`・`aligns`・`col_rules`・`row_rules`） | `kind="table"`・`label="table"`・`bbox` だけ |
+| table | 表のモデルが返した `Element`（`kind="table"`・`label="table"`・`cells`・`aligns`・`col_rules`・`row_rules`） | `kind="table"`・`label="table"`・`bbox` だけ |
 | math | `kind="text"`・`label="math"`・`text`（OCR の文字）・`tex` | `tex` なし |
-| figure | `kind="figure"`・`label="figure"`・`bbox` | （係を呼ばない） |
+| figure | `kind="figure"`・`label="figure"`・`bbox` | （モデルを呼ばない） |
 
 ## 呼ぶ順
 
 1ページの中で、次の順に呼ぶ。
 
-1. **文字の係**（text・code のブロックを全部まとめて1回）
-2. **太字の係**（text のブロック。文字の係が返した `label` を使って本文の箱を選ぶ）
-3. **表の係**（表のブロックごと）
-4. **数式の係**（数式のブロックごと）
+1. **文字のモデル**（text・code のブロックを全部まとめて1回）
+2. **太字のモデル**（text のブロック。文字のモデルが返した `label` を使って本文の箱を選ぶ）
+3. **表のモデル**（表のブロックごと）
+4. **数式のモデル**（数式のブロックごと）
 
-太字の結果を `runs` にするときは、文字の係が返した**行**を使う（下の「太字の係」）。そのため文字の係は行の数を変えない。
+太字の結果を `runs` にするときは、文字のモデルが返した**行**を使う（下の「太字のモデル」）。そのため文字のモデルは行の数を変えない。
 
 ## ② オペレータの中の振り分け（`Plan`・`Block`）
 
-② オペレータは、まずブロックごとに回す先を決めた一覧（`Plan`）を作り、それを見て各係を呼ぶ。
+② オペレータは、まずブロックごとに回す先を決めた一覧（`Plan`）を作り、それを見て各モデルを呼ぶ。
 `Plan` は外に返すものではないが、デバッグ・テストで見られるようにしておく。
 
 | 項目 | 内容 |
@@ -71,14 +71,14 @@
 | `bbox` | 0〜1（IR と同じ） |
 | `kind` | IR の kind（text / table / figure） |
 | `route` | 回す先（text / code / table / math / figure） |
-| `label` | 文字の係が返したラベル。呼ぶ前は `None` |
+| `label` | 文字のモデルが返したラベル。呼ぶ前は `None` |
 | `lines` | text・code のとき、① の OCR の行（文字と行の箱）。上から順 |
-| `is_body` | 太字の係の基準（`body`）に渡す本文の箱か |
+| `is_body` | 太字のモデルの基準（`body`）に渡す本文の箱か |
 
-## 文字の係（chihiro）
+## 文字のモデル（chihiro）
 
 text・code のブロックに、**ラベル（見出し・段落など）を付け、文字を整える**。
-文字を読むのは ① が選んだ OCR で済んでいるので、文字の係は OCR をしない。
+文字を読むのは ① が選んだ OCR で済んでいるので、文字のモデルは OCR をしない。
 [image_rule_based](../image_rule_based/README.md) の分類のルール（文字の大きさ・番号付き見出しなど）を中で使ってよい。
 
 ### 呼び方（案）
@@ -107,11 +107,11 @@ class TextResult:
 - **ページ全体を1回で渡す。** 見出しかどうかは本文の文字の大きさと比べて決めるため（`image_rule_based` と同じ）
 - **行の数を変えない。** 行をつなげたり分けたりしない。太字の行と対応させるのに使う。1行が空になってもよい（`""`）
 - `code=True` のブロックは、`label="code"` にして、**行頭の空白（字下げ）を戻す**。OCR は行頭の空白を落とすので、行の箱の左端の位置と文字の幅から空白の数を決める
-- `code=False` のブロックに `label="code"` を付けてもよい（コードだと気づいたとき）。そのときも字下げを戻す。そのブロックは太字の係に回さない
+- `code=False` のブロックに `label="code"` を付けてもよい（コードだと気づいたとき）。そのときも字下げを戻す。そのブロックは太字のモデルに回さない
 - `label="math"`・`"table"`・`"figure"` は付けない（それは ② オペレータが route で決める）
 - 文字の直し（よくある OCR の誤りを直す、など）はしてよい。ただし行の数は変えない
 
-## 太字の係（bold_detector、chihiro）
+## 太字のモデル（bold_detector、chihiro）
 
 chihiro の設計（`ai/bold_detector/`、ブランチ `feature/bold-detector`）の呼び方のまま使う。
 
@@ -122,9 +122,9 @@ results = judge(image_path, candidates=[...], body=[...])  # -> list[BoxResult]�
 
 ### オペレータが渡すもの
 
-- `candidates`：`route == "text"` で、文字の係が `label="code"` にしなかったブロックの `bbox` 全部（段落の箱のまま）
+- `candidates`：`route == "text"` で、文字のモデルが `label="code"` にしなかったブロックの `bbox` 全部（段落の箱のまま）
 - `body`：`is_body` のブロックの `bbox`。本文の箱は次の全部を満たすもの
-  - `route == "text"` で、文字の係の `label` が `paragraph`
+  - `route == "text"` で、文字のモデルの `label` が `paragraph`
   - 行の高さ（`lines` の箱の高さの中央値）が、ページの文字のブロック全体の行の高さの中央値から ±15% の中（`BODY_HEIGHT_TOLERANCE`）
 - **本文の箱が 3 つ未満のページでは `judge` を呼ばない。** `bold`・`runs` は書かない（`MIN_BODY_BOXES`）
 
@@ -134,10 +134,10 @@ results = judge(image_path, candidates=[...], body=[...])  # -> list[BoxResult]�
 
 **`runs`**：行ごとの結果（`BoxResult.lines`）を、OCR の行（`Block.lines` の箱）と**上下の重なり**で対応させる。行の数や順番では合わせない。
 
-- 太字の係は墨の量で行を切り、IR の文字は OCR が切った行なので、行の数がずれることがある（数式・小さい字・ルビなど）
+- 太字のモデルは墨の量で行を切り、IR の文字は OCR が切った行なので、行の数がずれることがある（数式・小さい字・ルビなど）
 - OCR の行ごとに、上下の重なりが一番大きい `LineResult` を選ぶ。重なりが低いほうの行の高さの 50% 未満（`LINE_MATCH_MIN_OVERLAP`）なら「対応なし」
 - **OCR の行が全部対応し、太字の行が1つ以上あるときだけ `runs` を書く。** 1行でも対応しなければ `runs` は書かず、要素の `bold` だけ書く
-- run の文字は、文字の係が返した行（`TextResult.lines`）。太字の行は `{"text": ..., "bold": true}`、それ以外の行は装飾なしの run にする。続けて同じ装飾の行は1つの run にまとめる
+- run の文字は、文字のモデルが返した行（`TextResult.lines`）。太字の行は `{"text": ..., "bold": true}`、それ以外の行は装飾なしの run にする。続けて同じ装飾の行は1つの run にまとめる
 - **`bold: false` は書かない。** IR の決めごと（[common/README.md](../common/README.md)：「装飾の付いていない項目は書かない」）に合わせ、`False`・`None` の行はどちらも装飾なしの run にする
 - 改行 `"\n"` は太字の run に入れず、装飾なしの run に入れる（run の `text` をつなげると要素の `text` と一致させる）
 
@@ -148,7 +148,7 @@ results = judge(image_path, candidates=[...], body=[...])  # -> list[BoxResult]�
  "runs": [{"text": "1 はじめに", "bold": true}, {"text": "\nこれは本文です。"}]}
 ```
 
-## 表の係（ikumi の image_table）
+## 表のモデル（ikumi の image_table）
 
 今ある関数をそのまま呼ぶ。
 
@@ -164,7 +164,7 @@ element = table_element(crop, model, bbox=block.bbox, reader=reader)  # -> Eleme
 
 ikumi に確かめたいこと：`table_element` を外から呼んでよいか（今は `predict.py` の中の関数）。
 
-## 数式の係（ikumi の math_ocr）
+## 数式のモデル（ikumi の math_ocr）
 
 今は `math_ocr/predict.py` に外から呼べる関数が無い（`main` だけ）。次の形の関数がほしい。
 
@@ -179,12 +179,12 @@ latex = read_math(crop)  # -> str | None
 
 ## 図
 
-係は呼ばない。IR に `kind="figure"`・`label="figure"`・`bbox` を書くだけで、画像の切り抜きは今ある [common/figures.py](../common/figures.py) の `crop_figures` が後ろで行う。
-図の説明文（キャプション）は、文字の係が `label="caption"` を付ければ、`common/blocks.py` が図とつなげる。
+モデルは呼ばない。IR に `kind="figure"`・`label="figure"`・`bbox` を書くだけで、画像の切り抜きは今ある [common/figures.py](../common/figures.py) の `crop_figures` が後ろで行う。
+図の説明文（キャプション）は、文字のモデルが `label="caption"` を付ければ、`common/blocks.py` が図とつなげる。
 
 ## まだ決めていないこと
 
 - レイアウト解析（natsuko）が `Block.lines` に入れる行の箱を、① が選んだ OCR から取る方法（EasyOCR は検出の箱を行とみなす案）
 - ② オペレータが code・math・table・figure を見分けるルール（natsuko）
 - 本文の箱の選び方の数字（±15%）は、本物のスクショで確かめて決める
-- 文字の係・数式の係の関数の名前と置き場所（各係の担当が決める）
+- 文字のモデル・数式のモデルの関数の名前と置き場所（各モデルの担当が決める）

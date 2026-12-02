@@ -2,11 +2,11 @@
 2段のオペレータ（① ページ単位 ＋ ② ブロック単位）の入出力の形。設計の説明は DESIGN.md。
 
   画像 → ① オペレータ（OCR の設定を選ぶ）→ OCR で読む ＋ レイアウト解析（tesseract:up2）
-       → ② オペレータ（ブロックごとに係を決めて呼ぶ）→ ラベル付きIR
+       → ② オペレータ（ブロックごとにモデルを決めて呼ぶ）→ ラベル付きIR
 
 オペレータが返すのはラベル付きIR（common/ir.py の IRDocument）だけ。新しい形は作らない。
-各係（太字・表・数式・図・文字）はオペレータが呼び、返ってきたものを IR に書くのはオペレータ。
-このファイルの Block・Plan は、② オペレータの中で使う「どの係に回すか」の一覧（デバッグ・テスト用に外からも見られる）。
+各モデル（太字・表・数式・図・文字）はオペレータが呼び、返ってきたものを IR に書くのはオペレータ。
+このファイルの Block・Plan は、② オペレータの中で使う「どのモデルに回すか」の一覧（デバッグ・テスト用に外からも見られる）。
 """
 
 from dataclasses import dataclass
@@ -15,11 +15,11 @@ from typing import Literal
 from common.ir import Bbox, Kind, Label
 
 # ② オペレータがブロックを回す先
-#   text   … 文字の係（chihiro）→ 太字の係（bold_detector、chihiro）
-#   code   … 文字の係（字下げの空白を戻す）。太字の係には回さない
-#   table  … 表の係（ikumi の image_table.predict.table_element）
-#   math   … 数式の係（ikumi の math_ocr）
-#   figure … 係は呼ばない（IR には kind="figure" と bbox だけ書く。切り抜きは後ろの common/figures.py）
+#   text   … 文字のモデル（chihiro）→ 太字のモデル（bold_detector、chihiro）
+#   code   … 文字のモデル（字下げの空白を戻す）。太字のモデルには回さない
+#   table  … 表のモデル（ikumi の image_table.predict.table_element）
+#   math   … 数式のモデル（ikumi の math_ocr）
+#   figure … モデルは呼ばない（IR には kind="figure" と bbox だけ書く。切り抜きは後ろの common/figures.py）
 Route = Literal["text", "code", "table", "math", "figure"]
 
 # 太字のモデルの基準にする本文の箱の最小数（bold_detector の設計「本文の箱は 3 つ以上」）。
@@ -46,7 +46,7 @@ class Block:
     bbox: Bbox  # 0〜1（IR と同じ (x0, y0, x1, y1)、左上原点）
     kind: Kind  # IR の kind（text / table / figure）
     route: Route
-    label: Label | None = None  # 文字の係が返したラベル（heading / paragraph / code …）。呼ぶ前・決められなければ None
+    label: Label | None = None  # 文字のモデルが返したラベル（heading / paragraph / code …）。呼ぶ前・決められなければ None
     lines: list[Line] | None = None  # route が text・code のときの行（上から順）。IR の text は "\n" でつないだもの
     is_body: bool = False  # 太字のモデルの基準（body）に渡す本文の箱か
 
