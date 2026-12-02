@@ -106,3 +106,11 @@ def test_layout_becomes_tags(has_tex, tmp_path):
     assert manifest["cases"], "どの文書もコンパイルできなかった"
     for case in manifest["cases"]:
         assert {"cls", "engine", "paper", "orientation", "font_size", "margin"} <= set(case["tags"])
+
+
+def test_styles_become_tags(has_tex, tmp_path):
+    out = tmp_path / "synth_styles"
+    main(["--out", str(out), "--docs", "2", "--features", "styles", "--rate", "1"])
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    for case in manifest["cases"]:
+        assert {"heading_style", "list_style", "has_quote", "has_link"} <= set(case["tags"])

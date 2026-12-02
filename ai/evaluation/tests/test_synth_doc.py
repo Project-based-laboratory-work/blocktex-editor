@@ -3,8 +3,8 @@ import random
 import pytest
 
 from evaluation.synth_doc import (
-    ENGLISH_ONLY, FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, Layout, figure_blocks, preamble, random_document, random_fonts,
-    random_layout, table_blocks, title_blocks,
+    ENGLISH_ONLY, FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, Layout, Styles, figure_blocks, list_block, preamble, quote_blocks,
+    random_document, random_fonts, random_layout, random_styles, table_blocks, title_blocks,
 )
 
 
@@ -164,3 +164,42 @@ def test_layout_measures_wrapped_column():
     assert rf"p{{0.4\linewidth}}" in table.tex and r"\mk{cw3s}" in table.tex and r"\mk{cw3e}" in table.tex
     assert table.col_widths == [None] * len(table.cells[0])  # 値はコンパイルしたPDFで測って入れる
     assert table.aligns[k] == "l"
+
+
+def test_styles_preamble():
+    head = preamble(styles=Styles(heading="titlesec", lists="enumitem", links=True))
+    assert r"\usepackage{titlesec}" in head and r"\usepackage{enumitem}" in head
+    # hyperref は最後に。setpagesize=false でないと、jsarticle の \mag の分だけ用紙が縮む
+    assert r"\usepackage[dvipdfmx,colorlinks,setpagesize=false]{hyperref}" in head
+    assert head.index("hyperref") > head.index("titlesec")
+    lua = preamble(layout=Layout(cls="article", engine="lualatex"), styles=Styles(heading="sectsty", links=True))
+    assert r"\allsectionsfont" in lua and r"\usepackage[colorlinks,setpagesize=false]{hyperref}" in lua
+    assert preamble(styles=Styles()) == preamble()  # 何も変えなければ同じ
+
+
+def test_random_styles_respects_class():
+    styles = [random_styles(random.Random(seed), "jsarticle") for seed in range(100)]
+    assert "sectsty" not in {s.heading for s in styles}  # sectsty は jsarticle 系では使えない
+    assert {s.lists for s in styles} == {"itemize", "enumerate", "enumitem", "description"}
+    assert "sectsty" in {random_styles(random.Random(seed), "article").heading for seed in range(100)}
+
+
+def test_description_term_is_bold_and_inside_the_block():
+    block = list_block(random.Random(1), "ja", 4, style="description")
+    assert block.label == "list" and r"\begin{description}" in block.tex
+    first_item = block.tex.splitlines()[1]
+    assert first_item.index(r"\mk{b4s}") < first_item.index(r"\mk{b4d0s}")  # 見出し語の前から始める
+    assert all(decoration == "bold" for _, decoration in block.decorations)
+
+
+def test_quote_paragraphs_are_paragraphs():
+    blocks = quote_blocks(random.Random(2), "en", 7, links=True)
+    assert all(b.label == "paragraph" for b in blocks) and [b.id for b in blocks] == list(range(7, 7 + len(blocks)))
+    tex = "\n\n".join(b.tex for b in blocks)
+    assert tex.startswith((r"\begin{quote}", r"\begin{quotation}")) and tex.rstrip().endswith(("{quote}", "{quotation}"))
+
+
+def test_styles_change_headings_and_lists():
+    tex, blocks = random_document(random.Random(0), "en", {"styles"}, None, None, Styles(heading="starred", lists="enumerate"))
+    assert all("*{" in b.tex for b in blocks if b.label == "heading")
+    assert r"\begin{itemize}" not in tex and r"\begin{enumerate}" in tex

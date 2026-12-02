@@ -10,6 +10,7 @@
 入れたかどうかは tags（has_table など）に残すので、評価で「表がある文書」「無い文書」に分けて比べられる。
 fonts を選ぶと、その文書の書体（和文・欧文・等幅・T1 fontenc）を tags（font_ja など）に残す。
 layout を選ぶと、文書クラス・エンジン・用紙・向き・文字サイズ・余白を tags（cls / engine など）に残す。
+styles を選ぶと、見出し・箇条書きの書き方と、quote・色やリンクを入れたかを tags（heading_style など）に残す。
 
 出力:
     <out>/manifest.json               全ケースの一覧と tags（評価で「英語だけ」などに分けて集計するのに使う）
@@ -33,7 +34,9 @@ from common.ir import save_ir
 from evaluation.ground_truth import build_ground_truth, compile_tex
 from evaluation.images import SITE_DPI, render_pages
 from evaluation.marks import read_marks
-from evaluation.synth_doc import FEATURES, Fonts, Layout, SourceBlock, document_files, random_document, random_fonts, random_layout
+from evaluation.synth_doc import (
+    FEATURES, Fonts, Layout, SourceBlock, Styles, document_files, random_document, random_fonts, random_layout, random_styles,
+)
 
 # 正解の範囲の幅（ground_truth.py の BASELINE_TOLERANCE・MATH_TOLERANCE）を決めたときの、本文の文字の大きさの上限(pt)
 REFERENCE_EM = 12.0
@@ -84,7 +87,8 @@ def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] 
     fonts = random_fonts(rng) if features is not None and "fonts" in features else None
     two_column = features is not None and "two_column" in features
     layout = random_layout(rng, lang, two_column) if features is not None and "layout" in features else None
-    tex, blocks = random_document(rng, lang, features, fonts, layout)
+    styles = random_styles(rng, layout.cls if layout else "jsarticle") if features is not None and "styles" in features else None
+    tex, blocks = random_document(rng, lang, features, fonts, layout, styles)
     case_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:  # .aux や .log などは、ここに出して最後に消す
         pdf = compile_tex(tex, Path(tmp), document_files(blocks), layout.engine if layout else "uplatex")
@@ -107,6 +111,8 @@ def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] 
             tags["columns"] = 2 if two_column else 1
         elif feature == "fonts":
             tags.update((fonts or Fonts()).tags())  # 書体を混ぜなかった文書は既定の書体
+        elif feature == "styles":
+            tags.update((styles or Styles()).tags())  # 書き方を変えなかった文書は普通の見出し・itemize
         elif feature == "layout":
             # 組版を変えなかった文書は jsarticle・uplatex・A4（文字サイズは本文から分からないので "-"）
             tags.update(layout.tags() if layout else {**Layout().tags(), "font_size": "-", "margin": "-"})

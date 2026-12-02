@@ -40,6 +40,7 @@ python -m pytest evaluation                                                     
 | `header` | ヘッダー（柱。ページの上の右寄せの文字） | `label="other"`（各ページの先頭） | `has_header` |
 | `fonts` | 書体（下の「書体を混ぜる」）。正解は変わらない | — | `font_ja` / `font_en` / `font_tt` / `fontenc` |
 | `layout` | 文書クラス・エンジン・用紙・向き・文字サイズ・余白（下の「組版を変える」） | — | `cls` / `engine` / `paper` / `orientation` / `font_size` / `margin` |
+| `styles` | 見出し・箇条書きの書き方、quote、色・リンク（下の「書き方を変える」） | 下の表のとおりに落とす | `heading_style` / `list_style` / `has_quote` / `has_link` |
 
 ```bash
 # 1つの機能だけを、全文書に入れたデータセット（10件で約15秒）
@@ -107,6 +108,23 @@ python -m evaluation.make_dataset --out evaluation/data/fonts_test --docs 60 --f
 python -m evaluation.make_dataset --out evaluation/data/layout_dev  --docs 80 --features all --seed 1
 python -m evaluation.make_dataset --out evaluation/data/layout_test --docs 80 --features all --seed 2
 ```
+
+### 書き方を変える（PDF読み込みの許可リストの段階3の前半）
+
+`styles` を入れた文書は、見出し・箇条書きの書き方を選び、quote と色・リンクを入れるかを決める。
+正解は、許可リストの「出力での扱い」のとおりに、エディタで表せる形に落とす。
+
+| tags | 選ぶもの | 正解 |
+|---|---|---|
+| `heading_style` | `plain`・`starred`（`\section*` など）・`titlesec`・`sectsty`（article だけ） | `heading`（レベルは同じ） |
+| `list_style` | `itemize`・`enumerate`・`enumitem`（記号・番号・間隔を変える）・`description` | `list`。description の見出し語は項目の頭の太字（`runs` の bold） |
+| `has_quote` | 段落の代わりに quote / quotation を置く | 中の段落ごとに `paragraph` |
+| `has_link` | 段落の最後に `\textcolor`・`\href`・`\url` の文を足す | 段落の中の文字（色・リンクは捨てる） |
+
+- sectsty は jsarticle 系・jlreq ではパッケージがエラーで止めるので、article の文書だけで選ぶ
+- description の見出し語は項目の左にはみ出して組まれるので、始まりの目印は見出し語の前（`\item[]` の中）に置く
+- hyperref には `setpagesize=false` を付ける。付けないと、geometry を使わない jsarticle の 11pt・12pt で、`\mag` の分だけ用紙が縮み（A4 が 496×702pt）、本文がページからはみ出した
+- 残り（`\paragraph`、minted・fancyvrb、tabularx、`\tableofcontents`、fancyhdr）は段階3の後半
 
 ### 正解を確かめる（check_dataset.py）
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw
 
 # 文書に入れられるもの。見出し・段落・箇条書きはいつも入る
-FEATURES = ["title", "decoration", "table", "figure", "math", "code", "two_column", "page_number", "header", "fonts", "layout"]
+FEATURES = ["title", "decoration", "table", "figure", "math", "code", "two_column", "page_number", "header", "fonts", "layout", "styles"]
 
 PREAMBLE = r"""%(documentclass)s
 %(geometry)s\usepackage%(graphicx)s{graphicx}
@@ -230,6 +230,73 @@ def random_layout(rng: random.Random, lang: str, two_column: bool = False) -> La
             return layout
 
 
+# 見た目を変えるパッケージ・書き方（PDF読み込みの許可リストの段階3。ai/CONSTRAINTS.md）。
+# 正解は、許可リストの「出力での扱い」のとおりに、エディタで表せる形に落とす
+# 見出し: 普通・\section* などの番号なし・titlesec で書式を変える・sectsty で書式を変える。どれも heading（レベルは同じ）。
+# sectsty は jsarticle 系・jlreq では使えない（パッケージがエラーで止める）ので article だけ
+HEADING_STYLES = ["plain", "starred", "titlesec", "sectsty"]
+HEADING_STYLE_CLASSES = {"sectsty": {"article"}}
+TITLESEC = r"""\usepackage{titlesec}
+\titleformat{\section}{\Large\sffamily\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\large\sffamily\bfseries}{\thesubsection}{1em}{}
+"""
+SECTSTY = r"""\usepackage{sectsty}
+\allsectionsfont{\sffamily\centering}
+"""
+# 箇条書き: itemize・enumerate・enumitem で記号や間隔を変えたもの・description。どれも list。
+# description の見出し語は、項目の頭の太字（文中の装飾 bold）にする
+LIST_STYLES = ["itemize", "enumerate", "enumitem", "description"]
+ENUMITEM_OPTIONS = [
+    ("itemize", r"[label=\textendash, leftmargin=*, itemsep=0pt]"),
+    ("enumerate", r"[label=(\arabic*), leftmargin=*, nosep]"),
+    ("enumerate", r"[label=\alph*), itemsep=2pt]"),
+]
+QUOTE_RATE = 0.3  # styles の文書で、段落の代わりに quote / quotation を置く割合
+LINK_RATE = 0.4   # styles の文書で、段落の最後に色・リンク・URL の文を足す割合
+LINK_SENTENCES = {
+    "ja": {
+        "href": r"詳細は\href{https://example.com/docs}{資料}を参照する。",
+        "url": r"データは\url{https://example.com/data_v2}にある。",
+        "color": r"\textcolor{red}{重要な点}に注意する。",
+    },
+    "en": {
+        "href": r"See \href{https://example.com/docs}{the documentation}.",
+        "url": r"The data is at \url{https://example.com/data_v2}.",
+        "color": r"Note the \textcolor{red}{important point}.",
+    },
+}
+
+
+@dataclass
+class Styles:
+    """見た目を変えるパッケージ・書き方の選び方"""
+    heading: str = "plain"
+    lists: str = "itemize"
+    quote: bool = False
+    links: bool = False
+
+    def preamble(self, layout: "Layout | None" = None) -> str:
+        """\\begin{document} の前に足す行。hyperref はほかのパッケージの後に読み込む決まりなので最後に置く"""
+        lines = {"titlesec": TITLESEC, "sectsty": SECTSTY}.get(self.heading, "")
+        if self.lists == "enumitem":
+            lines += r"\usepackage{enumitem}" + "\n"
+        if self.links:
+            dvi = layout is None or layout.dvi
+            # setpagesize=false: hyperref が用紙の大きさを書き込むと、jsarticle の \mag（11pt・12pt）の分だけ用紙が縮み、本文がはみ出す
+            options = f"{'dvipdfmx,' if dvi else ''}colorlinks,setpagesize=false"
+            lines += r"\usepackage{xcolor}" + "\n" + rf"\usepackage[{options}]{{hyperref}}" + "\n"
+        return lines
+
+    def tags(self) -> dict[str, str | bool]:
+        return {"heading_style": self.heading, "list_style": self.lists, "has_quote": self.quote, "has_link": self.links}
+
+
+def random_styles(rng: random.Random, cls: str = "jsarticle") -> Styles:
+    """見出し・箇条書きの書き方をランダムに選び、quote と色・リンクを入れるかを決める。文書クラスで使えないものは選ばない"""
+    headings = [h for h in HEADING_STYLES if cls in HEADING_STYLE_CLASSES.get(h, {cls})]
+    return Styles(heading=rng.choice(headings), lists=rng.choice(LIST_STYLES), quote=rng.random() < 0.5, links=rng.random() < 0.5)
+
+
 # 言語ごとの材料。英語の文書がASCIIだけになるように、英語側には日本語を入れない
 WORDS = {
     "ja": {
@@ -298,6 +365,7 @@ def preamble(
     header: str | None = None,
     fonts: Fonts | None = None,
     layout: Layout | None = None,
+    styles: Styles | None = None,
 ) -> str:
     """文書の頭（\\begin{document} とその直後の \\tabcolsep を測る目印まで）。header はヘッダー（柱）に出す文字。
     fonts を渡さなければ既定の書体。layout を渡さなければ jsarticle・uplatex・A4（size の文字サイズ）"""
@@ -312,7 +380,7 @@ def preamble(
         "graphicx": "[dvipdfmx]" if dvi else "",
         "mark": MARK_COMMANDS["dvipdfmx" if dvi else layout.engine],
         "pagestyle": page_style(page_number, header, title_page_too=layout is not None),
-        "fonts": fonts.preamble(layout) if fonts else "",
+        "fonts": (fonts.preamble(layout) if fonts else "") + (styles.preamble(layout) if styles else ""),
         "probe": probe,
     }
 
@@ -359,29 +427,60 @@ def sentence(rng: random.Random, lang: str, block: SourceBlock | None = None) ->
     return text[0].upper() + text[1:]  # 英語は文頭を大文字に（日本語は変わらない）
 
 
-def heading(rng: random.Random, lang: str, i: int) -> SourceBlock:
+def heading(rng: random.Random, lang: str, i: int, starred: bool = False) -> SourceBlock:
+    """見出し。starred なら \\section* などの番号なしにする（正解は同じ heading・同じレベル）"""
     level = rng.choice([1, 2, 3])
-    command = HEADING_COMMANDS[level - 1]
+    command = HEADING_COMMANDS[level - 1] + ("*" if starred else "")
     title = rng.choice(WORDS[lang]["headings"])
     return SourceBlock(i, "heading", level, rf"\{command}{{{mark(f'b{i}s')}{title}{mark(f'b{i}e')}}}")
 
 
-def paragraph(rng: random.Random, lang: str, i: int, decorate: bool = True) -> SourceBlock:
+def paragraph(rng: random.Random, lang: str, i: int, decorate: bool = True, links: bool = False) -> SourceBlock:
+    """段落。links なら、ときどき最後に色・リンク・URL の文を足す（正解は段落の中の文字で、色とリンクは捨てる）"""
     block = SourceBlock(i, "paragraph", None, "")
     text = WORDS[lang]["sep"].join(sentence(rng, lang, block if decorate else None) for _ in range(rng.randint(2, 6)))
+    if links and rng.random() < LINK_RATE:
+        text += WORDS[lang]["sep"] + LINK_SENTENCES[lang][rng.choice(list(LINK_SENTENCES[lang]))]
     start, end = mark(f"b{i}s"), mark(f"b{i}e")
     block.tex = f"{start}{text}{end}"
     return block
 
 
-def list_block(rng: random.Random, lang: str, i: int, decorate: bool = True) -> SourceBlock:
+def list_block(rng: random.Random, lang: str, i: int, decorate: bool = True, style: str = "itemize") -> SourceBlock:
+    """箇条書き。style は LIST_STYLES のどれか。description の見出し語は、項目の頭の太字（装飾 bold）として正解に入れる"""
     block = SourceBlock(i, "list", None, "")
     items = [sentence(rng, lang, block if decorate else None) for _ in range(rng.randint(2, 4))]
+    if style == "description":
+        # 見出し語は項目の左にはみ出して組まれるので、始まりの目印は見出し語の前（\item[] の中）に置く
+        terms = rng.sample(TABLE_WORDS[lang], len(items))
+        lines = [r"\begin{description}"]
+        for k, (term, item) in enumerate(zip(terms, items)):
+            name = f"b{i}d{len(block.decorations)}"
+            block.decorations.append((name, "bold"))
+            start = mark(f"b{i}s") if k == 0 else ""
+            end = mark(f"b{i}e") if k == len(items) - 1 else ""
+            lines.append(rf"  \item[{{{start}{mark(name + 's')}{term}{mark(name + 'e')}}}] {item}{end}")
+        block.tex = "\n".join([*lines, r"\end{description}"])
+        return block
     items[0] = mark(f"b{i}s") + items[0]
     items[-1] += mark(f"b{i}e")
-    lines = [r"\begin{itemize}", *(rf"  \item {item}" for item in items), r"\end{itemize}"]
+    env, options = "itemize", ""
+    if style == "enumerate":
+        env = "enumerate"
+    elif style == "enumitem":
+        env, options = rng.choice(ENUMITEM_OPTIONS)
+    lines = [rf"\begin{{{env}}}{options}", *(rf"  \item {item}" for item in items), rf"\end{{{env}}}"]
     block.tex = "\n".join(lines)
     return block
+
+
+def quote_blocks(rng: random.Random, lang: str, i: int, decorate: bool = True, links: bool = False) -> list[SourceBlock]:
+    """quote / quotation の中の段落（1〜2個、番号は i から）。正解は段落ごとの paragraph（引用の字下げは捨てる）"""
+    env = rng.choice(["quote", "quotation"])
+    blocks = [paragraph(rng, lang, i + k, decorate, links) for k in range(rng.randint(1, 2))]
+    blocks[0].tex = rf"\begin{{{env}}}" + "\n" + blocks[0].tex
+    blocks[-1].tex += "\n" + rf"\end{{{env}}}"
+    return blocks
 
 
 def title_blocks(rng: random.Random, lang: str, i: int) -> list[SourceBlock]:
@@ -583,14 +682,19 @@ def code_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
 
 
 def random_document(
-    rng: random.Random, lang: str, features: set[str] | None = None, fonts: Fonts | None = None, layout: Layout | None = None
+    rng: random.Random,
+    lang: str,
+    features: set[str] | None = None,
+    fonts: Fonts | None = None,
+    layout: Layout | None = None,
+    styles: Styles | None = None,
 ) -> tuple[str, list[SourceBlock]]:
     """ランダムな文書のTeXと、置いたブロックの一覧を返す。
 
     features（FEATURES のうち入れるもの）を渡すと、そのとおりに入れる（表なら1つ以上の節に表を置く）。
     渡さないときは、ときどきタイトル・著者・日付を置き、文中の装飾を混ぜる（表・図などは入れない）。
-    書体は fonts、文書クラス・エンジン・用紙・文字サイズは layout で決める（features の "fonts" / "layout" は、
-    呼ぶ側が random_fonts / random_layout で選んで渡すための印）。
+    書体は fonts、文書クラス・エンジン・用紙・文字サイズは layout、見出し・箇条書きの書き方や quote・リンクは styles で決める
+    （features の "fonts" / "layout" / "styles" は、呼ぶ側が random_fonts / random_layout / random_styles で選んで渡すための印）。
     """
     if features is None:
         features = {"decoration"} | ({"title"} if rng.random() < TITLE_RATE else set())
@@ -609,10 +713,18 @@ def random_document(
     n_sections = max(rng.randint(2, 4), len(extras))
     placed = dict(zip(rng.sample(range(n_sections), len(extras)), extras))
     for section in range(n_sections):
-        blocks.append(heading(rng, lang, len(blocks)))  # 番号は「今までに置いたブロックの数」= 0, 1, 2, ...
+        # 番号は「今までに置いたブロックの数」= 0, 1, 2, ...
+        blocks.append(heading(rng, lang, len(blocks), styles.heading == "starred") if styles else heading(rng, lang, len(blocks)))
         for _ in range(rng.randint(1, 3)):
-            builder = rng.choice([paragraph, paragraph, list_block])  # 段落を出やすく
-            blocks.append(builder(rng, lang, len(blocks), decorate))
+            if styles is None:
+                builder = rng.choice([paragraph, paragraph, list_block])  # 段落を出やすく
+                blocks.append(builder(rng, lang, len(blocks), decorate))
+            elif styles.quote and rng.random() < QUOTE_RATE:
+                blocks += quote_blocks(rng, lang, len(blocks), decorate, styles.links)
+            elif rng.random() < 2 / 3:
+                blocks.append(paragraph(rng, lang, len(blocks), decorate, styles.links))
+            else:
+                blocks.append(list_block(rng, lang, len(blocks), decorate, styles.lists))
         extra = placed.get(section)
         if extra == "table":
             blocks += table_blocks(rng, lang, len(blocks), "two_column" in features, size, measure=layout is not None)
@@ -630,6 +742,7 @@ def random_document(
         HEADER_TEXT[lang] if "header" in features else None,
         fonts,
         layout,
+        styles,
     )
     body = "\n\n".join(b.tex for b in blocks if b.tex)
     return head + body + "\n\\end{document}\n", blocks
