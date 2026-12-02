@@ -5,7 +5,8 @@
        → ② オペレータ（ブロックごとにモデルを決めて呼ぶ）→ ラベル付きIR
 
 オペレータが返すのはラベル付きIR（common/ir.py の IRDocument）だけ。新しい形は作らない。
-各モデル（太字・表・数式・図・文字）はオペレータが呼び、返ってきたものを IR に書くのはオペレータ。
+各モデル（文字・表・数式）はオペレータが呼び、返ってきたものを IR に書くのはオペレータ。
+太字のモデルは文字のモデルの中で呼ばれ、結果は文字のモデルの返り値（TextResult.bold）で受け取る。
 このファイルの Block・Plan は、② オペレータの中で使う「どのモデルに回すか」の一覧（デバッグ・テスト用に外からも見られる）。
 """
 
@@ -15,18 +16,14 @@ from typing import Literal
 from common.ir import Bbox, Kind, Label
 
 # ② オペレータがブロックを回す先
-#   text   … 文字のモデル（chihiro）→ 太字のモデル（bold_detector、chihiro）
+#   text   … 文字のモデル（chihiro。中で太字のモデル bold_detector も呼ぶ）
 #   code   … 文字のモデル（字下げの空白を戻す）。太字のモデルには回さない
 #   table  … 表のモデル（ikumi の image_table.predict.table_element）
 #   math   … 数式のモデル（ikumi の math_ocr）
 #   figure … モデルは呼ばない（IR には kind="figure" と bbox だけ書く。切り抜きは後ろの common/figures.py）
 Route = Literal["text", "code", "table", "math", "figure"]
 
-# 太字のモデルの基準にする本文の箱の最小数（bold_detector の設計「本文の箱は 3 つ以上」）。
-# これより少ないページでは judge を呼ばず、bold・runs は書かない
-MIN_BODY_BOXES = 3
-# 本文の箱にする条件：行の高さが、ページの文字のブロックの行の高さの中央値から ±この割合の中
-BODY_HEIGHT_TOLERANCE = 0.15
+# 本文の箱の選び方（±15%・2 行以上・3 つ以上）は文字のモデルの中で決める（DESIGN.md「太字のモデル」）
 # OCR の行と、太字のモデルが切った行を対応させるときの、上下の重なりの最小値（低いほうの行の高さに対する割合）
 LINE_MATCH_MIN_OVERLAP = 0.5
 
@@ -49,7 +46,6 @@ class Block:
     route: Route
     label: Label | None = None  # 文字のモデルが返したラベル（heading / paragraph / code …）。呼ぶ前・決められなければ None
     lines: list[Line] | None = None  # route が text・code のときの行（上から順）。IR の text は "\n" でつないだもの
-    is_body: bool = False  # 太字のモデルの基準（body）に渡す本文の箱か
 
     @property
     def text(self) -> str | None:

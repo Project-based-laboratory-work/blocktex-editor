@@ -364,7 +364,7 @@ def attach_lines(blocks: list[Block], lines: list[Line]) -> list[Block]:
     out = []
     for i, b in enumerate(blocks):
         if i in new_lines:
-            b = Block(bbox=b.bbox, kind=b.kind, route=b.route, label=b.label, lines=sort_lines(new_lines[i]), is_body=b.is_body)
+            b = Block(bbox=b.bbox, kind=b.kind, route=b.route, label=b.label, lines=sort_lines(new_lines[i]))
             if b.kind == "text" and not b.lines:
                 continue  # ① の OCR では文字が無かった
         out.append(b)

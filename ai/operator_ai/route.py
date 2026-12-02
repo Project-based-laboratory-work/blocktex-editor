@@ -140,7 +140,7 @@ def _line_height(blocks: list[Block]) -> float:
 def _merge(a: Block, b: Block) -> Block:
     lines = sorted([*(a.lines or []), *(b.lines or [])], key=lambda ln: (ln.bbox[1], ln.bbox[0]))
     box = (min(a.bbox[0], b.bbox[0]), min(a.bbox[1], b.bbox[1]), max(a.bbox[2], b.bbox[2]), max(a.bbox[3], b.bbox[3]))
-    return Block(bbox=box, kind=a.kind, route=a.route, label=a.label, lines=lines, is_body=a.is_body)
+    return Block(bbox=box, kind=a.kind, route=a.route, label=a.label, lines=lines)
 
 
 def _close(a: Block, b: Block, gap: float) -> bool:
@@ -255,7 +255,7 @@ def expand_math(blocks: list[Block], image) -> list[Block]:
                         x0, y0, x1, y1 = min(x0, p[0]), min(y0, p[1]), max(x1, p[2]), max(y1, p[3])
                         grown = True
             b = Block(bbox=(round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)), kind=b.kind, route=b.route,
-                      label=b.label, lines=b.lines, is_body=b.is_body)
+                      label=b.label, lines=b.lines)
         out.append(b)
     return out
 
@@ -268,7 +268,7 @@ def assign_routes(blocks: list[Block], image=None) -> list[Block]:
         if b.route == "text":
             route = route_of(b, blocks)
             b = Block(bbox=b.bbox, kind="table" if route == "table" else b.kind, route=route, label=b.label,
-                      lines=b.lines, is_body=b.is_body)
+                      lines=b.lines)
         routed.append(b)
     merged = merge_fragments(routed)
     if image is None:
