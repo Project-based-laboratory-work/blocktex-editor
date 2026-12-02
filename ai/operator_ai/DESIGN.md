@@ -1,6 +1,7 @@
 # オペレータが返すもの・モデルとの受け渡し（設計・案）
 
-**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。ほかのモデルは、各モデルの担当が設計を始めるための叩き台。chihiro・ikumi とはまだ合意していない。**
+**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。ほかのモデルは、各モデルの担当が設計を始めるための叩き台。ikumi とはまだ合意していない。**
+**文字のモデルと太字のモデルの呼ぶ順（文字のモデルの中で太字のモデルを呼ぶ）と、`TextResult.bold` は chihiro の提案（2026-12-02「文字のモデルと太字のモデルの呼ぶ順（提案）」）で natsuko・chihiro が合意。**
 型は [pipeline.py](pipeline.py)。関数の名前・置き場所は各モデルの担当が決めてよい。**渡すもの・返すもの・決めごと**が合っていれば、オペレータ側で合わせる。
 
 ## 全体
@@ -10,7 +11,7 @@
  → ① オペレータ（ページ単位。画像全体を見て OCR と設定を選ぶ。学習版 train.py）
  → ① が選んだ OCR で読む ＋ レイアウト解析（tesseract:up2 で固定。ブロック・行・座標）
  → ② オペレータ（ブロック単位。ルール。ブロックごとに回す先 route を決める）
-      ├ text   → 文字のモデル（chihiro）→ 太字のモデル（bold_detector、chihiro）
+      ├ text   → 文字のモデル（chihiro。中で太字のモデル bold_detector も呼ぶ）
       ├ code   → 文字のモデル（chihiro。字下げの空白を戻す）
       ├ table  → 表のモデル（ikumi の image_table）
       ├ math   → 数式のモデル（ikumi の math_ocr）
@@ -38,9 +39,10 @@
 
 **ラベル付きIR（[common/ir.py](../common/ir.py) の `IRDocument`）だけ。** 新しい形は作らない。
 
-- 1画像 ＝ 1ページ。`extractor="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
+- 1画像 ＝ 1ページ。`extractor="operator"`・`structurer="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
 - `elements` は読み順
 - 後ろはこれまでと同じ：`common/blocks.py` でエディタ用JSONにし、`common/figures.py` で図を切り抜く
+- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（`table_element` の `model`・`reader` は包む側で1回だけ読み込む）
 
 | route | IR に書くもの | モデルを呼ばなかった・失敗したとき |
 |---|---|---|
@@ -54,12 +56,29 @@
 
 1ページの中で、次の順に呼ぶ。
 
-1. **文字のモデル**（text・code のブロックを全部まとめて1回）
-2. **太字のモデル**（text のブロック。文字のモデルが返した `label` を使って本文の箱を選ぶ）
-3. **表のモデル**（表のブロックごと）
-4. **数式のモデル**（数式のブロックごと）
+1. **文字のモデル**（text・code のブロックを全部まとめて1回。**太字のモデルは文字のモデルの中で呼ぶ**。太字の結果も `TextResult.bold` で一緒に返ってくる）
+2. **表のモデル**（表のブロックごと）
+3. **数式のモデル**（数式のブロックごと）
 
+オペレータは太字のモデル（`judge`）を直接呼ばない。文字のモデルが、ラベルを決める前に太字を測り、見出しを決める手がかりに使う（画像から測った文字の大きさでは、見出しと本文の差がほとんど出ないため。image_dataset で見出しと本文の大きさの比の中央値は 1.02）。
 太字の結果を `runs` にするときは、文字のモデルが返した**行**を使う（下の「太字のモデル」）。そのため文字のモデルは行の数を変えない。
+
+## レイアウト解析が作るもの（natsuko、[layout.py](layout.py)）
+
+`analyze_image(image_path) -> list[Block]`（読み順）。中身は [README の「レイアウト解析」](README.md#レイアウト解析2段のオペレータ2026-12-02)。
+
+| 項目 | レイアウト解析が入れるもの |
+|---|---|
+| `bbox`・`kind` | up2 の段落（text）と、罫線から見つけた表（table）・図（figure）・枠付きのコード（text） |
+| `route` | 仮の値：text / table / figure / code（枠付きのコードだけ）。math と枠の無い code は ② オペレータが決める |
+| `lines` | up2 の行。① が別の OCR を選んだときは `attach_lines` で ① の行に入れ替える。図は `None` |
+| `label` | 入れない（文字のモデルの結果を ② オペレータが入れる） |
+
+そのあと ② オペレータの振り分け（[route.py](route.py) の `assign_routes(blocks, image)`、画像1枚なら `route_image(image_path)`）が、`route` を text / code / math / table / figure に決め直す。
+
+- 数式・コードの切れ端は1つのブロックにまとめる。`lines` は中の行を上から順に並べたもの
+- **OCR が何も読まなかった数式は、`lines=[]`（文字なし）の math のブロックになる。** 数式のモデルは画像を切り抜いて読むので困らない。IR の `text` は空文字にする
+- 数字の並ぶ罫線の無い表は `kind="table"`・`route="table"` になる
 
 ## ② オペレータの中の振り分け（`Plan`・`Block`）
 
@@ -73,12 +92,17 @@
 | `route` | 回す先（text / code / table / math / figure） |
 | `label` | 文字のモデルが返したラベル。呼ぶ前は `None` |
 | `lines` | text・code のとき、① の OCR の行（文字と行の箱）。上から順 |
-| `is_body` | 太字のモデルの基準（`body`）に渡す本文の箱か |
 
 ## 文字のモデル（chihiro）
 
-text・code のブロックに、**ラベル（見出し・段落など）を付け、文字を整える**。
+text・code のブロックに、**ラベル（見出し・段落など）を付け、文字を整える**。中で太字のモデルも呼び、その結果を一緒に返す。
 文字を読むのは ① が選んだ OCR で済んでいるので、文字のモデルは OCR をしない。
+
+中でやること（順に）：
+
+1. **本文の箱を仮に選ぶ**（ラベルは使わない）。下の「太字のモデル」
+2. **太字のモデル**（`judge`）を呼び、行ごとの太字を得る
+3. **ラベルを決める**。文字の大きさ・番号・形に加えて、太字も手がかりにして `label` と `level` を決める
 [image_rule_based](../image_rule_based/README.md) の分類のルール（文字の大きさ・番号付き見出しなど）を中で使ってよい。
 
 ### 呼び方（案）
@@ -100,6 +124,7 @@ class TextResult:
     lines: list[str]       # 整えた後の行の文字。必ず渡した lines と同じ数・同じ順
     label: Label | None    # heading / paragraph / list / caption / title / author / date / other / code
     level: int | None      # label="heading" のときの見出しレベル（1〜3）。分からなければ None
+    bold: BoxResult | None # 太字のモデル（judge）の結果（行ごとの太字を含む）。呼ばなかった・コードのブロックは None
 ```
 
 ### 決めごと
@@ -107,28 +132,32 @@ class TextResult:
 - **ページ全体を1回で渡す。** 見出しかどうかは本文の文字の大きさと比べて決めるため（`image_rule_based` と同じ）
 - **行の数を変えない。** 行をつなげたり分けたりしない。太字の行と対応させるのに使う。1行が空になってもよい（`""`）
 - `code=True` のブロックは、`label="code"` にして、**行頭の空白（字下げ）を戻す**。OCR は行頭の空白を落とすので、行の箱の左端の位置と文字の幅から空白の数を決める
-- `code=False` のブロックに `label="code"` を付けてもよい（コードだと気づいたとき）。そのときも字下げを戻す。そのブロックは太字のモデルに回さない
+- `code=False` のブロックに `label="code"` を付けてもよい（コードだと気づいたとき）。そのときも字下げを戻す。太字は測ったあとでも、そのブロックの `bold` は `None` で返す
 - `label="math"`・`"table"`・`"figure"` は付けない（それは ② オペレータが route で決める）
 - 文字の直し（よくある OCR の誤りを直す、など）はしてよい。ただし行の数は変えない
 
 ## 太字のモデル（bold_detector、chihiro）
 
-chihiro の設計（`ai/bold_detector/`、ブランチ `feature/bold-detector`）の呼び方のまま使う。
+chihiro の設計（`ai/bold_detector/`、ブランチ `feature/bold-detector`）。**オペレータは直接呼ばず、文字のモデルが中で呼ぶ。** `judge` の呼び方と `BoxResult` の形は変えない（太字だけ試したいときは、今までどおり `judge` を直接呼べる）。
 
 ```python
 from bold_detector import judge
 results = judge(image_path, candidates=[...], body=[...])  # -> list[BoxResult]（candidates と同じ順）
 ```
 
-### オペレータが渡すもの
+### 文字のモデルが渡すもの（文字のモデルの中で決める）
 
-- `candidates`：`route == "text"` で、文字のモデルが `label="code"` にしなかったブロックの `bbox` 全部（段落の箱のまま）
-- `body`：`is_body` のブロックの `bbox`。本文の箱は次の全部を満たすもの
-  - `route == "text"` で、文字のモデルの `label` が `paragraph`
-  - 行の高さ（`lines` の箱の高さの中央値）が、ページの文字のブロック全体の行の高さの中央値から ±15% の中（`BODY_HEIGHT_TOLERANCE`）
-- **本文の箱が 3 つ未満のページでは `judge` を呼ばない。** `bold`・`runs` は書かない（`MIN_BODY_BOXES`）
+- `candidates`：`code=False` のブロック（`route == "text"`）の `bbox` 全部（段落の箱のまま）
+- `body`：本文の箱の `bbox`。**ラベルは使わずに**仮に選ぶ。次の全部を満たすもの
+  - 行の高さ（`lines` の箱の高さの中央値）が、ページの文字のブロック全体の行の高さの中央値から ±15% の中
+  - 2 行以上ある（見出しはふつう 1 行なので、本文の箱に見出しが混じりにくくなる）
+- 本文の箱は線の太さの基準（中央値）にするだけなので、仮に選んだものに見出しが少し混じっても基準はほとんど動かない
+- **本文の箱が 3 つ未満のページでは `judge` を呼ばない。** `TextResult.bold` は全部 `None` で返す。オペレータは `bold`・`runs` を書かない
+- 数字（±15%・2 行・3 つ）は文字のモデルの中の定数で、本物のスクショで確かめて決める（chihiro）
 
 ### 返ってきたものを IR に書く決めごと
+
+オペレータは `TextResult.bold`（`BoxResult`）を受け取って、次のとおり IR に書く。`TextResult.bold` が `None` なら `bold`・`runs` は書かない。
 
 **要素の `bold`**：`BoxResult.bold` をそのまま書く（`True` / `False`）。`None` なら書かない。
 
@@ -184,7 +213,7 @@ latex = read_math(crop)  # -> str | None
 
 ## まだ決めていないこと
 
-- レイアウト解析（natsuko）が `Block.lines` に入れる行の箱を、① が選んだ OCR から取る方法（EasyOCR は検出の箱を行とみなす案）
-- ② オペレータが code・math・table・figure を見分けるルール（natsuko）
-- 本文の箱の選び方の数字（±15%）は、本物のスクショで確かめて決める
+- ① が EasyOCR を選んだときの行の箱（`attach_lines` は、EasyOCR の検出の箱を1行とみなして入れる。val ではつないで f1・CER とも良くなった。本物のスクショで確かめる）
+- ② オペレータが code・math・table を見分けるルールは1つ目ができた（route.py）。val だけで決めたので、本物のスクショと test で確かめる（natsuko）
+- 本文の箱の選び方の数字（±15%・2 行以上・3 つ以上）は、本物のスクショで確かめて決める（chihiro。文字のモデルの中）
 - 文字のモデル・数式のモデルの関数の名前と置き場所（各モデルの担当が決める）
