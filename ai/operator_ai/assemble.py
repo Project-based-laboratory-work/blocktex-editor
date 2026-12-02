@@ -1,8 +1,11 @@
 """
 ② オペレータの最後：振り分けたブロック（Plan）から、各モデルを呼んでラベル付きIRを書く（DESIGN.md「オペレータが返すもの」）。
 
-    python -m operator_ai.assemble 画像 [--out 出力.ir.json]   # 1枚をラベル付きIRにする
-    python -m operator_ai.assemble --eval val                    # 保存した up2 の結果で採点する
+    python -m operator_ai.assemble 画像 [--out 出力.ir.json] [--ocr tesseract:invert]   # 1枚をラベル付きIRにする
+    python -m operator_ai.assemble --eval val    # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
+
+流れ：① オペレータ（train.py のモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け
+     → 文字だけ ① が選んだ OCR の行に入れ替える → 各モデルを呼んで IR を書く
 
 モデルはまだ揃っていないので、Models に渡したものだけ呼ぶ。渡さなかった・失敗したモデルのブロックは、
 DESIGN.md の表の「モデルを呼ばなかった・失敗したとき」のとおりに書く（OCR の文字のまま、表は箱だけ、数式は tex なし）。
@@ -162,43 +165,77 @@ def build_ir(plan: Plan, models: Models | None = None, image: Image.Image | None
                       pages=[page], params=params)
 
 
-def plan_image(image_path: str) -> Plan:
-    """画像1枚をレイアウト解析して振り分ける（OCR は今はレイアウト解析と同じ tesseract:up2）"""
+def choose_setting(image_path: str) -> str:
+    """① オペレータ：画像の特徴量から OCR の設定を選ぶ（train.py で保存したモデル）。モデルが無ければ up2"""
+    from operator_ai import layout
+    from operator_ai.features import measure
+    from operator_ai.train import MODEL_PATH, choose
+
+    if not MODEL_PATH.exists():
+        return ":".join(layout.LAYOUT_OCR)
+    return choose(measure(str(image_path)))
+
+
+def plan_blocks(image, paragraphs: Page, layout_lines: Page, chosen_lines: Page | None) -> list[Block]:
+    """レイアウト解析（up2）→ 振り分け → ① が選んだ OCR の行に入れ替える（up2 のときは入れ替えない）。
+    振り分けは up2 の行で決める（しきい値を up2 で決めたため）。入れ替えるのは文字だけ"""
     from operator_ai import layout
     from operator_ai.route import assign_routes
-    from operator_ai.score_all import run_tesseract
 
-    ocr = run_tesseract(layout.LAYOUT_OCR[1], str(image_path))
+    blocks = assign_routes(layout.analyze(image, paragraphs, layout_lines), image)
+    if chosen_lines is not None:
+        blocks = layout.attach_lines(blocks, layout.ocr_lines(chosen_lines))
+    return blocks
+
+
+def plan_image(image_path: str, setting: str | None = None) -> Plan:
+    """画像1枚 → ① で OCR の設定を選ぶ → レイアウト解析・振り分け → Plan。setting を渡すと ① を飛ばす"""
+    from operator_ai import layout
+    from operator_ai.score_all import parse_setting, run_ocr, run_tesseract
+
+    setting = setting or choose_setting(image_path)
+    up2 = run_tesseract(layout.LAYOUT_OCR[1], str(image_path))
+    chosen = None
+    if setting != ":".join(layout.LAYOUT_OCR):
+        chosen = run_ocr(*parse_setting(setting), str(image_path)).lines.pages[0]
     image = layout.load_rgb(image_path)
-    blocks = assign_routes(layout.analyze(image, ocr.paragraphs.pages[0], ocr.lines.pages[0]), image)
-    return Plan(image_path=str(image_path), width=image.shape[1], height=image.shape[0],
-                ocr=":".join(layout.LAYOUT_OCR), blocks=blocks)
+    blocks = plan_blocks(image, up2.paragraphs.pages[0], up2.lines.pages[0], chosen)
+    return Plan(image_path=str(image_path), width=image.shape[1], height=image.shape[0], ocr=setting, blocks=blocks)
 
 
-def run(image_path: str, models: Models | None = None) -> IRDocument:
+def run(image_path: str, models: Models | None = None, setting: str | None = None) -> IRDocument:
     """入口：画像 → ラベル付きIR"""
-    return build_ir(plan_image(image_path), models)
+    return build_ir(plan_image(image_path, setting), models)
 
 
 # ---------------------------------------------------------------------------
-# 採点（保存した up2 の結果を使う）
+# 採点（保存した OCR の結果を使う）
 # ---------------------------------------------------------------------------
 
 LABELS_TO_REPORT = ("code", "math", "table", "figure")
+WAYS = {"up2": "OCR は up2 のまま", "chosen": "① が選んだ OCR の行に入れ替え"}
 
 
 def evaluate(dataset: str, limit: int | None = None) -> dict:
-    """モデルを呼ばない（全部「呼ばなかったとき」の書き方）ラベル付きIRを、正解と比べる"""
+    """モデルを呼ばない（全部「呼ばなかったとき」の書き方）ラベル付きIRを、正解と比べる。
+    OCR を up2 のままにしたときと、① が選んだ設定の行に入れ替えたときを並べる。ページ全体の CER も測る"""
     import cv2
 
     from common.ir import load_ir
     from evaluation.metrics import Counts, count_document, label_scores, summarize
     from operator_ai import layout
-    from operator_ai.route import assign_routes
+    from operator_ai.evaluate import load_features
+    from operator_ai.score_all import page_char_errors, parse_setting
+    from operator_ai.train import choose
 
     root = Path("image_dataset/data") / dataset
-    cache = Path("operator_ai/data") / dataset / "ocr" / layout.LAYOUT_OCR[0] / layout.LAYOUT_OCR[1]
-    counts = Counts()
+    ocr_root = Path("operator_ai/data") / dataset / "ocr"
+    up2_dir = ocr_root.joinpath(*layout.LAYOUT_OCR)
+    features = load_features(Path("operator_ai/results") / dataset / "features.csv")
+    up2_name = ":".join(layout.LAYOUT_OCR)
+    counts = {w: Counts() for w in WAYS}
+    page = {w: [0, 0] for w in WAYS}  # [誤り, 文字数]
+    picked: dict[str, int] = {}
     problems = 0
     truths = sorted((root / "truth").glob("*.ir.json"))[:limit]
     for path in truths:
@@ -207,25 +244,39 @@ def evaluate(dataset: str, limit: int | None = None) -> dict:
         gt = truth.pages[0]
         image_path = next(root.glob(f"images/{case}.*"))
         image = cv2.cvtColor(cv2.imread(str(image_path)), cv2.COLOR_BGR2RGB)
-        blocks = assign_routes(layout.analyze(image, load_ir(str(cache / f"{case}.ir.json")).pages[0],
-                                              load_ir(str(cache / f"{case}.lines.ir.json")).pages[0]), image)
-        plan = Plan(image_path=str(image_path), width=int(gt.width), height=int(gt.height),
-                    ocr=":".join(layout.LAYOUT_OCR), blocks=blocks)
-        doc = build_ir(plan)
-        problems += len(validate(doc))
-        count_document(doc, truth, counts)
-    labels = label_scores(counts)
-    return {"n": len(truths), "summary": summarize(counts), "problems": problems,
-            "labels": {k: v for k, v in labels.items() if k in LABELS_TO_REPORT}}
+        para = load_ir(str(up2_dir / f"{case}.ir.json")).pages[0]
+        lines = load_ir(str(up2_dir / f"{case}.lines.ir.json")).pages[0]
+        setting = choose(dict(features[case]))
+        picked[setting] = picked.get(setting, 0) + 1
+        chosen = None
+        if setting != up2_name:
+            chosen = load_ir(str(ocr_root.joinpath(*parse_setting(setting)) / f"{case}.lines.ir.json")).pages[0]
+        for way, use in (("up2", None), ("chosen", chosen)):
+            plan = Plan(image_path=str(image_path), width=int(gt.width), height=int(gt.height),
+                        ocr=up2_name if use is None else setting, blocks=plan_blocks(image, para, lines, use))
+            doc = build_ir(plan)
+            problems += len(validate(doc))
+            count_document(doc, truth, counts[way])
+            e = page_char_errors(doc.pages[0], gt)
+            page[way][0] += e["errors"]
+            page[way][1] += e["chars"]
+    return {"n": len(truths), "problems": problems, "picked": picked,
+            "summary": {w: summarize(c) for w, c in counts.items()},
+            "page_cer": {w: e / max(n, 1) for w, (e, n) in page.items()},
+            "labels": {k: v for k, v in label_scores(counts["chosen"]).items() if k in LABELS_TO_REPORT}}
 
 
 def report(result: dict) -> str:
-    s = result["summary"]
     keys = ("precision", "recall", "f1", "miou", "order_acc", "cer", "label_acc")
-    rows = ["| " + " | ".join(keys) + " |", "|" + "---|" * len(keys),
-            "| " + " | ".join("—" if s[k] is None else f"{s[k]:.3f}" for k in keys) + " |",
-            "", f"IR の決めごとに合わない要素: {result['problems']}", "",
-            "| label | 正解の数 | 予測の数 | 見つけた割合 | recall | precision | f1 |", "|---|---|---|---|---|---|---|"]
+    rows = ["| | " + " | ".join(keys) + " | ページ全体の CER |", "|---|" + "---|" * (len(keys) + 1)]
+    for way, title in WAYS.items():
+        s = result["summary"][way]
+        rows.append(f"| {title} | " + " | ".join("—" if s[k] is None else f"{s[k]:.3f}" for k in keys)
+                    + f" | {result['page_cer'][way]:.3f} |")
+    picked = "、".join(f"{k} {v}" for k, v in sorted(result["picked"].items(), key=lambda t: -t[1]))
+    rows += ["", f"① が選んだ設定（枚数）: {picked}", "", f"IR の決めごとに合わない要素: {result['problems']}", "",
+             "ラベルごと（① が選んだ OCR の行に入れ替えたもの）", "",
+             "| label | 正解の数 | 予測の数 | 見つけた割合 | recall | precision | f1 |", "|---|---|---|---|---|---|---|"]
     for label, v in result["labels"].items():
         cells = ["—" if v[k] is None else f"{v[k]:.2f}" for k in ("found_rate", "recall", "precision", "f1")]
         rows.append(f"| {label} | {v['n_gt']} | {v['n_pred']} | " + " | ".join(cells) + " |")
@@ -236,6 +287,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="② オペレータ：振り分けたブロックからラベル付きIRを書く")
     parser.add_argument("image", nargs="?", help="IR にする画像")
     parser.add_argument("--out", help="IR の保存先（省くと標準出力）")
+    parser.add_argument("--ocr", help="OCR の設定（例 tesseract:invert）。省くと ① オペレータが選ぶ")
     parser.add_argument("--eval", help="採点するデータセット（例: val）")
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
@@ -246,7 +298,7 @@ def main() -> None:
         return
     if not args.image:
         parser.error("画像か --eval を指定してください")
-    text = json.dumps(to_dict(run(args.image)), ensure_ascii=False, indent=2)
+    text = json.dumps(to_dict(run(args.image, setting=args.ocr)), ensure_ascii=False, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     else:

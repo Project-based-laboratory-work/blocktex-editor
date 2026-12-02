@@ -348,9 +348,38 @@ def draw(image: np.ndarray, blocks: list[Block]) -> np.ndarray:
     return out
 
 
+# ① の OCR の行を入れるブロックを決めるとき、行の真ん中が入らなくても、行の面積のこの割合以上が重なればそのブロックに入れる
+ATTACH_MIN_OVERLAP = 0.5
+# どのブロックにも入らない行をまとめて段落にするときの、上下の隙間の最大（行の高さに対する割合）
+EXTRA_MAX_GAP = 1.0
+
+
+def _overlap_area(a: Bbox, b: Bbox) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def group_lines(lines: list[Line]) -> list[Block]:
+    """どのブロックにも入らなかった行を、上下に近く横に重なるものどうし段落（text のブロック）にまとめる"""
+    if not lines:
+        return []
+    height = statistics.median(ln.bbox[3] - ln.bbox[1] for ln in lines)
+    groups: list[list[Line]] = []
+    for ln in sorted(lines, key=lambda l: (l.bbox[1], l.bbox[0])):
+        for g in groups:
+            last = g[-1]
+            close = 0 <= ln.bbox[1] - last.bbox[3] <= EXTRA_MAX_GAP * height or _center(ln.bbox)[1] <= last.bbox[3]
+            if close and min(ln.bbox[2], last.bbox[2]) > max(ln.bbox[0], last.bbox[0]):
+                g.append(ln)
+                break
+        else:
+            groups.append([ln])
+    return [Block(bbox=_union([ln.bbox for ln in g]), kind="text", route="text", lines=sort_lines(g)) for g in groups]
+
+
 def attach_lines(blocks: list[Block], lines: list[Line]) -> list[Block]:
-    """① が選んだ OCR の行で、text・code・表のブロックの lines を入れ替える（① が up2 なら呼ばなくてよい）。
-    行の真ん中が入るブロックに入れる。どこにも入らない行は、その行だけのブロック（text）にして読み順の最後に足す"""
+    """① が選んだ OCR の行で、text・code・表・数式のブロックの lines を入れ替える（① が up2 なら呼ばなくてよい）。
+    行の真ん中が入るブロック（無ければ、行の半分以上が重なるブロック）に入れる。
+    どこにも入らない行は、近いものどうし段落にまとめ、読み順の中に入れる（真上のブロックの後）"""
     targets = [i for i, b in enumerate(blocks) if b.route != "figure"]
     new_lines: dict[int, list[Line]] = {i: [] for i in targets}
     extra = []
@@ -359,16 +388,21 @@ def attach_lines(blocks: list[Block], lines: list[Line]) -> list[Block]:
         hit = [i for i in targets if _inside(point, blocks[i].bbox)]
         if hit:
             new_lines[min(hit, key=lambda i: _area(blocks[i].bbox))].append(ln)
+            continue
+        share = {i: _overlap_area(ln.bbox, blocks[i].bbox) / max(_area(ln.bbox), 1e-9) for i in targets}
+        best = max(share, key=share.get, default=None)
+        if best is not None and share[best] >= ATTACH_MIN_OVERLAP:
+            new_lines[best].append(ln)
         else:
-            extra.append(Block(bbox=ln.bbox, kind="text", route="text", lines=[ln]))
+            extra.append(ln)
     out = []
     for i, b in enumerate(blocks):
         if i in new_lines:
             b = Block(bbox=b.bbox, kind=b.kind, route=b.route, label=b.label, lines=sort_lines(new_lines[i]))
-            if b.kind == "text" and not b.lines:
-                continue  # ① の OCR では文字が無かった
+            if b.route in ("text", "code") and not b.lines:
+                continue  # ① の OCR では文字が無かった（数式は墨から見つけたものもあるので、文字が無くても残す）
         out.append(b)
-    return out + extra
+    return reading_order(out, group_lines(extra))
 
 
 def to_page(blocks: list[Block], width: int, height: int) -> Page:

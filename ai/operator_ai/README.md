@@ -421,16 +421,27 @@ val（854枚）での結果（[results/val/analysis/route.md](results/val/analys
 振り分けたブロック（`Plan`）から、各モデルを呼んでラベル付きIRを書く。書き方は [DESIGN.md](DESIGN.md) の「オペレータが返すもの」「返ってきたものを IR に書く決めごと」のとおり。
 
 ```bash
-python -m operator_ai.assemble 画像.png --out 画像.ir.json   # 1枚をラベル付きIRにする
-python -m operator_ai.assemble --eval val                     # 保存した up2 の結果で採点する
+python -m operator_ai.assemble 画像.png --out 画像.ir.json   # 1枚をラベル付きIRにする（OCR の設定は ① が選ぶ。--ocr tesseract:invert で決め打ちもできる）
+python -m operator_ai.assemble --eval val                     # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
 python -m pytest operator_ai/tests/test_assemble.py
 ```
 
+- 流れ：① オペレータ（`train.py` の保存したモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け → **文字だけ ① が選んだ OCR の行に入れ替える**（`layout.attach_lines`）→ 各モデルを呼んで IR を書く。振り分けを up2 の行で決めるのは、しきい値を up2 で決めたため
+- ① の OCR の行は、行の真ん中が入るブロックに入れる。どのブロックにも入らない行（up2 が読まなかった文字）は、近いものどうし段落にまとめ、真上のブロックの後に入れる
 - モデルは `Models(read_text=…, read_table=…, read_math=…)` で渡す。渡さなかったモデルのブロックは「モデルを呼ばなかったとき」の書き方（OCR の文字のまま・表は箱だけ・数式は `tex` なし）にするので、モデルが揃う前でも IR は作れる
 - モデルの中の例外はページを止めず、`params["errors"]` に残す
 - 太字の結果（`TextResult.bold`）は、OCR の行と上下の重なりで対応させて `bold`・`runs` にする
 
-モデルを呼ばない今の状態の val（854枚）での結果（[results/val/analysis/assemble.md](results/val/analysis/assemble.md)）。箱の f1 は route.py と同じ 0.719 で、IR の決めごとに合わない要素は 0。ラベルで見ると、code f1 0.81・math 0.72・table 0.89・figure 0.98。見出し・段落などのラベルは、文字のモデル（chihiro）が入ると付く。
+モデルを呼ばない今の状態の val（854枚）での結果（[results/val/analysis/assemble.md](results/val/analysis/assemble.md)。① のモデルは train ＋ train2 で学習したもので、val は学習に使っていない）：
+
+| | f1 | ページ全体の CER |
+|---|---|---|
+| OCR は up2 のまま | 0.719 | 0.154 |
+| ① が選んだ OCR の行に入れ替え | **0.724** | **0.149** |
+
+- ① は 854 枚のうち 289 枚で up2 以外を選んだ（EasyOCR up2_lowtext 141 枚など）。IR の決めごとに合わない要素は 0
+- ラベルで見ると、code f1 0.82・math 0.72・table 0.89・figure 0.98。見出し・段落などのラベルは、文字のモデル（chihiro）が入ると付く
+- どのブロックにも入らない行を1行ずつのブロックにしたときは、ページ全体の CER 0.145 だが f1 0.711（細切れの箱が増える）。段落にまとめると f1 は上がるが、CER は 0.149 になる。ページ全体の CER は、ブロックの中の行の位置を高さで等分して決める（`score_all.split_lines`）ので、大きさの違う行（見出しと本文）が1つのブロックに入ると、行を別の正解のブロックに数えてしまうことがある
 
 ## 進め方
 
@@ -537,6 +548,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-02 | `assemble.py` に ① オペレータをつないだ。OCR の設定は ① が選び、レイアウト解析・振り分けは up2 のまま、文字だけ ① が選んだ OCR の行に入れ替える。どのブロックにも入らない行は段落にまとめて読み順に入れる（`attach_lines` を変えた。墨から見つけた数式のブロックを消してしまう誤りも直した）。val で f1 0.719 → 0.724、ページ全体の CER 0.154 → 0.149。test はまだ見ていない | natsuko |
 | 2026-12-02 | ラベル付きIRを書く `assemble.py` を追加（DESIGN.md の書き方をコードにした）。渡したモデルだけ呼び、無いモデルのブロックは「呼ばなかったとき」の書き方にする。IR に `structurer="operator"` も付ける。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（案。ikumi とは未合意）。文字のモデルの `TextBlock`・`TextResult` を pipeline.py に置いた（DESIGN.md の案のまま） | natsuko |
 | 2026-12-02 | 文字のモデルと太字のモデルの呼ぶ順を変えた（chihiro の提案）。太字のモデル（`judge`）はオペレータではなく**文字のモデルの中で先に呼び**、見出しの判定に太字を使う。結果は `TextResult.bold`（`BoxResult | None`）で返し、オペレータはそれで `bold`・`runs` を書く（書き方は変えない）。本文の箱はラベルを使わず「行の高さが ±15%・2 行以上」で文字のモデルが選ぶ。`Block.is_body`・`MIN_BODY_BOXES`・`BODY_HEIGHT_TOLERANCE` は pipeline.py から消した。数字（±15%・2 行・3 つ）は本物のスクショで確かめて決める | natsuko・chihiro |
 | 2026-12-02 | ② オペレータの振り分け（ルール）`route.py` を追加。数式・コード・数字の並ぶ表を見分け、切れ端をまとめ、OCR が読まなかった数式を墨から足す。val で f1 0.641 → 0.719、数式 65%・コード 82%・表 90% を route まで当てる。test はまだ見ていない | natsuko |

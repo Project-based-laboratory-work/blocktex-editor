@@ -145,6 +145,13 @@ def test_attach_lines_moves_other_ocr_lines_into_blocks():
     assert out[2].lines[0].text == "外"
 
 
+def test_attach_lines_keeps_math_found_from_ink_without_lines():
+    para = Block(bbox=(0.1, 0.1, 0.9, 0.2), kind="text", route="text", lines=[Line("up2", (0.1, 0.1, 0.9, 0.15))])
+    math = Block(bbox=(0.3, 0.3, 0.7, 0.35), kind="text", route="math", lines=[])
+    out = layout.attach_lines([para, math], [])
+    assert [(b.route, b.lines) for b in out] == [("math", [])]
+
+
 def test_dark_page_is_inverted_before_finding_rules():
     image = np.full((H, W, 3), 30, np.uint8)
     image[100, 100:500] = 230
