@@ -460,6 +460,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-02 | [DESIGN.md](DESIGN.md) に、太字のほかの係（文字・表・数式・図）への渡すもの・返すもの、全部の係に共通の決めごと、呼ぶ順、失敗したときに IR に書くものを足した。文字の係・数式の係の呼び方は叩き台。図は係を呼ばず、今ある `common/figures.py` で切り抜く。**chihiro・ikumi とはまだ合意していない** | natsuko（案） |
 | 2026-12-02 | オペレータを2段（① ページ単位・② ブロック単位）にする案と、オペレータが返すもの（ラベル付きIR）・係との受け渡しの案を [DESIGN.md](DESIGN.md)・[pipeline.py](pipeline.py) に書いた。太字のモデルとの受け渡しは chihiro の bold_detector の設計に合わせた（IR の `bold`・`runs` を書くのはオペレータ）。`runs` は行を上下の重なりで対応させる・`bold: false` は書かない・本文の箱が3つ未満なら呼ばない、は natsuko の案。**chihiro・ikumi とはまだ合意していない** | natsuko（案） |
 | 2026-12-02 | 実験7。train3（seed 4、4000文書）を作って採点した。train ＋ train2 ＋ train3（8000文書）で学習しても、val の差の埋まり具合は 39〜41% で、train ＋ train2 と変わらなかった。`train.py` と保存したモデル（train ＋ train2 で学習）は変えていない。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
 | 2026-12-01 | 実験5・6。train2（seed 3、2000文書）を作って採点した。`train.py` を ExtraTrees・w = 0.94 に変え、`--scores`・`--features` をいくつか並べられるようにした。train ＋ train2 で学習して val で `cer_page` 0.1041・f1 0.573（差の埋まり具合 40%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |

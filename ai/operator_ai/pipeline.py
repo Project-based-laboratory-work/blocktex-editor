@@ -15,11 +15,11 @@ from typing import Literal
 from common.ir import Bbox, Kind, Label
 
 # ② オペレータがブロックを回す先
-#   text   … 文字（chihiro）。太字のモデル（bold_detector、chihiro）にも回す
-#   code   … 文字の係に回す（字下げの空白を残す）。太字のモデルには回さない
-#   table  … ikumi の表のモデル（image_table.predict.table_element）
-#   math   … ikumi の数式のモデル（math_ocr）
-#   figure … 切り抜くだけ（IR には kind="figure" と bbox だけ書く）
+#   text   … 文字の係（chihiro）→ 太字の係（bold_detector、chihiro）
+#   code   … 文字の係（字下げの空白を戻す）。太字の係には回さない
+#   table  … 表の係（ikumi の image_table.predict.table_element）
+#   math   … 数式の係（ikumi の math_ocr）
+#   figure … 係は呼ばない（IR には kind="figure" と bbox だけ書く。切り抜きは後ろの common/figures.py）
 Route = Literal["text", "code", "table", "math", "figure"]
 
 # 太字のモデルの基準にする本文の箱の最小数（bold_detector の設計「本文の箱は 3 つ以上」）。
@@ -46,7 +46,7 @@ class Block:
     bbox: Bbox  # 0〜1（IR と同じ (x0, y0, x1, y1)、左上原点）
     kind: Kind  # IR の kind（text / table / figure）
     route: Route
-    label: Label | None = None  # heading / paragraph / list / code / math …。決められなければ None
+    label: Label | None = None  # 文字の係が返したラベル（heading / paragraph / code …）。呼ぶ前・決められなければ None
     lines: list[Line] | None = None  # route が text・code のときの行（上から順）。IR の text は "\n" でつないだもの
     is_body: bool = False  # 太字のモデルの基準（body）に渡す本文の箱か
 
