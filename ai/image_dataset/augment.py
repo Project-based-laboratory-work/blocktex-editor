@@ -5,12 +5,14 @@
   - clean:      何もしない（PDFをそのまま画像にしたもの）
   - screenshot: PDFビューアの画面のスクリーンショット風。ページの一部だけを切り出す、ダークモード、背景色、
                 ビューアの背景（ページの周りの灰色など）と枠、画面の解像度への縮小、ときどきJPEG（送ったときの圧縮）
-  - photo:      紙を撮った写真風。紙の色、明るさのむら、傾き・ゆがみ（周りに机が写る）、ぼかし、ノイズ、JPEG。
-                入力はスクリーンショットを想定するので、既定では作らない（build の --styles で指定すれば作れる）
+  - photo:      紙をスマホで撮った写真風。紙の色、紙のたわみ（行が弓なりに曲がる）、傾きと斜めから撮った台形のゆがみ、
+                明るさのむら、手やスマホの影、光の反射、色かぶり、ピンぼけ・手ぶれ、ノイズ、スマホのシャープ処理、JPEG。
+                紙いっぱいに撮った想定で、周りに机は写さない（ページの外は紙の色で埋める）。
+                既定では作らない（build の --styles で指定すれば作れる）
 
 どれをどのくらい崩したかは params に記録する（正解のIRの params に入る）。
-傾け・ゆがみでは、bbox の四隅を同じ変換で動かし、それを囲む軸に平行な四角を新しい bbox にする
-（文字の周りに少し余白が増えるが、傾きが数度なので小さい）。
+傾け・ゆがみ・たわみでは、bbox の四隅（たわみでは上下の辺の何点か）を同じ変換で動かし、それを囲む軸に平行な四角を
+新しい bbox にする（文字の周りに余白が増える。傾きが大きいほど増える）。
 """
 
 import random
@@ -30,8 +32,6 @@ DARK_FOREGROUNDS = [(230, 230, 230), (212, 212, 212), (248, 248, 242), (200, 200
 LIGHT_BACKGROUNDS = [(250, 244, 230), (244, 244, 244), (238, 236, 225), (255, 253, 245), (232, 236, 240)]
 # PDFビューアで、ページの周りに見える背景（暗い灰色・明るい灰色・白に近い灰色）
 VIEWER_BACKGROUNDS = [(82, 86, 89), (64, 64, 64), (50, 54, 57), (128, 128, 128), (204, 204, 204), (230, 230, 230), (240, 240, 240)]
-# 写真で紙の周りに写るもの（机など）
-DESK_COLORS = [(120, 90, 60), (60, 60, 60), (200, 200, 195), (150, 120, 90), (30, 30, 35)]
 
 
 @dataclass
@@ -131,12 +131,14 @@ def scale(image: np.ndarray, boxes: np.ndarray, factor: float) -> tuple[np.ndarr
 def warp(
     image: np.ndarray, boxes: np.ndarray, corners: np.ndarray, margin: int, border: tuple[int, int, int]
 ) -> tuple[np.ndarray, np.ndarray]:
-    """画像の四隅（左上・右上・右下・左下）を corners（元の画像の座標）に動かし、周りに margin px の余白（border の色）を付ける"""
+    """画像の四隅（左上・右上・右下・左下）を corners に動かす。動かしたページ全体が入る大きさにして、
+    周りに margin px の余白を付ける。ページの外は border の色で埋める"""
     height, width = image.shape[:2]
     src = np.array([[0, 0], [width, 0], [width, height], [0, height]], np.float32)
-    dst = corners.astype(np.float32) + margin
+    lowest, highest = corners.min(0), corners.max(0)
+    dst = (corners - lowest + margin).astype(np.float32)
     matrix = cv2.getPerspectiveTransform(src, dst)
-    size = (width + 2 * margin, height + 2 * margin)
+    size = tuple(int(np.ceil(v)) + 2 * margin for v in highest - lowest)
     warped = cv2.warpPerspective(image, matrix, size, flags=cv2.INTER_LINEAR, borderValue=border)
     # bbox の四隅を同じ変換で動かし、囲む四角にする
     x0, y0, x1, y1 = boxes.T
@@ -146,15 +148,50 @@ def warp(
     return warped, clip_boxes(new_boxes, *size)
 
 
-def random_corners(width: int, height: int, rng: random.Random, max_angle: float, max_skew: float) -> tuple[np.ndarray, dict]:
-    """少し回して、四隅を少しずつずらした（斜めから撮ったような）四隅の位置"""
+# 台形のゆがみで縮める辺（左上・右上・右下・左下の四隅のうち、どの2つか）
+KEYSTONE_EDGES = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+
+
+def random_corners(
+    width: int, height: int, rng: random.Random, max_angle: float, max_skew: float, max_keystone: float = 0.0
+) -> tuple[np.ndarray, dict]:
+    """斜めから撮ったような四隅の位置。まず1つの辺を縮めて台形にし（カメラが紙に対して傾いている）、
+    回して、四隅を少しずつずらす"""
+    corners = np.array([[0, 0], [width, 0], [width, height], [0, height]], float)
+    params: dict = {}
+    keystone = rng.uniform(0, max_keystone)
+    if keystone > 0:
+        edge = rng.choice(list(KEYSTONE_EDGES))
+        a, b = KEYSTONE_EDGES[edge]
+        middle = (corners[a] + corners[b]) / 2
+        corners[[a, b]] = middle + (corners[[a, b]] - middle) * (1 - keystone)  # 遠い辺は短く写る
+        params["keystone"] = {"edge": edge, "amount": round(keystone, 3)}
     angle = np.deg2rad(rng.uniform(-max_angle, max_angle))
     center = np.array([width / 2, height / 2])
     rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
-    corners = np.array([[0, 0], [width, 0], [width, height], [0, height]], float)
     corners = (corners - center) @ rotation.T + center
     corners += np.array([[rng.uniform(-1, 1) * width, rng.uniform(-1, 1) * height] for _ in range(4)]) * max_skew
-    return corners, {"angle": round(float(np.rad2deg(angle)), 2), "skew": max_skew}
+    return corners, {"angle": round(float(np.rad2deg(angle)), 2), "skew": max_skew, **params}
+
+
+def bend(image: np.ndarray, boxes: np.ndarray, amount: float, fill: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """紙のたわみ。横の位置 x の列を、縦に amount * sin(π x / 幅) px ずらす（行が弓なりに曲がる）。
+    はみ出さないように上下に |amount| px 広げ、空いたところは fill の色で埋める"""
+    height, width = image.shape[:2]
+    pad = int(np.ceil(abs(amount)))
+    xs = np.arange(width, dtype=np.float32)
+    shift = (amount * np.sin(np.pi * (xs + 0.5) / width)).astype(np.float32)
+    map_x = np.broadcast_to(xs, (height + 2 * pad, width)).copy()
+    map_y = (np.arange(height + 2 * pad, dtype=np.float32)[:, None] - pad - shift[None, :]).astype(np.float32)
+    bent = cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=fill)
+    # bbox は、上下の辺の何点かを同じだけずらして、それを囲む
+    samples = np.linspace(boxes[:, 0], boxes[:, 2], 16, axis=1) if len(boxes) else np.zeros((0, 16))
+    moved = amount * np.sin(np.pi * (samples + 0.5) / width)
+    new_boxes = boxes.copy()
+    if len(boxes):
+        new_boxes[:, 1] = boxes[:, 1] + pad + moved.min(1)
+        new_boxes[:, 3] = boxes[:, 3] + pad + moved.max(1)
+    return bent, clip_boxes(new_boxes, width, height + 2 * pad)
 
 
 def lighting(image: np.ndarray, rng: random.Random, strength: float) -> np.ndarray:
@@ -165,6 +202,57 @@ def lighting(image: np.ndarray, rng: random.Random, strength: float) -> np.ndarr
     ramp = (xs / width - 0.5) * np.cos(theta) + (ys / height - 0.5) * np.sin(theta)  # -0.7〜0.7 くらい
     gain = 1 - strength * (ramp - ramp.min()) / max(float(ramp.max() - ramp.min()), 1e-6)
     return (image.astype(np.float32) * gain[..., None]).clip(0, 255).astype(np.uint8)
+
+
+def shadow(image: np.ndarray, rng: random.Random, strength: float, share: float) -> np.ndarray:
+    """手やスマホの影。画像の端から share（0〜1）の広さにかかる、縁のぼけた暗い部分。strength は暗さ（0〜1）"""
+    height, width = image.shape[:2]
+    theta = rng.uniform(0, 2 * np.pi)
+    ys, xs = np.mgrid[0:height, 0:width].astype(np.float32)
+    ramp = (xs / width - 0.5) * np.cos(theta) + (ys / height - 0.5) * np.sin(theta)
+    mask = (ramp > np.quantile(ramp, 1 - share)).astype(np.float32)
+    mask = cv2.GaussianBlur(mask, (0, 0), max(height, width) * rng.uniform(0.01, 0.05))  # 影の縁のぼけ
+    return (image.astype(np.float32) * (1 - strength * mask)[..., None]).clip(0, 255).astype(np.uint8)
+
+
+def glare(image: np.ndarray, rng: random.Random, strength: float) -> np.ndarray:
+    """光の反射。楕円の形に白っぽくなる（真ん中が一番強い）。strength は真ん中で白に近づける割合（0〜1）"""
+    height, width = image.shape[:2]
+    cx, cy = rng.uniform(0.1, 0.9) * width, rng.uniform(0.1, 0.9) * height
+    rx, ry = rng.uniform(0.08, 0.3) * width, rng.uniform(0.05, 0.2) * height
+    ys, xs = np.mgrid[0:height, 0:width].astype(np.float32)
+    mask = np.exp(-(((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2))
+    out = image.astype(np.float32)
+    return (out + (255 - out) * (strength * mask)[..., None]).clip(0, 255).astype(np.uint8)
+
+
+def color_cast(image: np.ndarray, gains: tuple[float, float, float]) -> np.ndarray:
+    """色かぶり（電球の黄色っぽさ・蛍光灯の青っぽさ）。R・G・B にそれぞれ gains を掛ける"""
+    return (image.astype(np.float32) * np.array(gains, np.float32)).clip(0, 255).astype(np.uint8)
+
+
+def resize_long_side(image: np.ndarray, boxes: np.ndarray, long_side: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """長い辺が long_side px になるように拡大・縮小する。返すのは (画像, bbox, 倍率)"""
+    factor = long_side / max(image.shape[:2])
+    resized, moved = scale(image, boxes, factor)
+    return resized, moved, factor
+
+
+def motion_blur(image: np.ndarray, length: int, angle: float) -> np.ndarray:
+    """手ぶれ。angle（度）の向きに length px 流れる"""
+    if length <= 1:
+        return image
+    kernel = np.zeros((length, length), np.float32)
+    kernel[length // 2, :] = 1
+    rotation = cv2.getRotationMatrix2D((length / 2 - 0.5, length / 2 - 0.5), angle, 1.0)
+    kernel = cv2.warpAffine(kernel, rotation, (length, length))
+    return cv2.filter2D(image, -1, kernel / max(float(kernel.sum()), 1e-6))
+
+
+def sharpen(image: np.ndarray, amount: float) -> np.ndarray:
+    """スマホのカメラがかけるシャープ処理（アンシャープマスク）。文字の縁が強くなり、ノイズも目立つ"""
+    soft = cv2.GaussianBlur(image, (0, 0), 1.0).astype(np.float32)
+    return (image.astype(np.float32) * (1 + amount) - soft * amount).clip(0, 255).astype(np.uint8)
 
 
 def blur(image: np.ndarray, sigma: float) -> np.ndarray:
@@ -224,24 +312,54 @@ def augment(image: np.ndarray, boxes: list[Bbox], style: str, rng: random.Random
             quality = rng.randint(50, 95)
 
     elif style == "photo":
+        paper = (255, 255, 255)
         if rng.random() < 0.7:
-            color = rng.choice(LIGHT_BACKGROUNDS)
-            image = tint(image, color)
-            params["paper"] = color
+            paper = rng.choice(LIGHT_BACKGROUNDS)
+            image = tint(image, paper)
+            params["paper"] = paper
+        if rng.random() < 0.5:  # 紙のたわみ（ページの高さの1.5%まで。上にも下にも曲がる）
+            amount = rng.uniform(-0.015, 0.015) * image.shape[0]
+            image, arr = bend(image, arr, amount, paper)
+            params["bend"] = round(amount, 1)
+        # 傾き・台形のゆがみ。紙いっぱいに撮った想定で、ページの外は紙の色で埋める（机は写さない）
         height, width = image.shape[:2]
-        corners, corner_params = random_corners(width, height, rng, max_angle=3.0, max_skew=0.03)
-        margin = int(max(width, height) * rng.uniform(0.02, 0.08))
-        desk = rng.choice(DESK_COLORS)
-        image, arr = warp(image, arr, corners, margin, desk)
-        params.update(corner_params, margin=margin, desk=desk)
-        strength = rng.uniform(0.0, 0.35)
+        corners, corner_params = random_corners(width, height, rng, max_angle=8.0, max_skew=0.02, max_keystone=0.15)
+        margin = int(max(width, height) * rng.uniform(0.0, 0.03))
+        image, arr = warp(image, arr, corners, margin, paper)
+        params.update(corner_params, margin=margin)
+        strength = rng.uniform(0.0, 0.4)
         image = lighting(image, rng, strength)
-        sigma_blur, sigma_noise = rng.uniform(0.0, 1.2), rng.uniform(0.0, 6.0)
-        image = noise(blur(image, sigma_blur), rng, sigma_noise)
-        factor = rng.uniform(0.6, 1.0)
-        image, arr = scale(image, arr, factor)
-        params.update(lighting=round(strength, 3), blur=round(sigma_blur, 2), noise=round(sigma_noise, 2), scale=round(factor, 3))
-        quality = rng.randint(60, 90)
+        params["lighting"] = round(strength, 3)
+        if rng.random() < 0.4:
+            dark, share = rng.uniform(0.15, 0.5), rng.uniform(0.1, 0.5)
+            image = shadow(image, rng, dark, share)
+            params["shadow"] = {"strength": round(dark, 3), "share": round(share, 3)}
+        if rng.random() < 0.25:
+            shine = rng.uniform(0.3, 0.7)
+            image = glare(image, rng, shine)
+            params["glare"] = round(shine, 3)
+        if rng.random() < 0.5:
+            gains = tuple(round(rng.uniform(0.94, 1.06), 3) for _ in range(3))
+            image = color_cast(image, gains)
+            params["color_cast"] = list(gains)
+        # 送ったり保存したりするときの大きさ（長い辺）。ぼけ・ノイズは、この大きさの画素で付ける
+        image, arr, factor = resize_long_side(image, arr, rng.randint(1000, 2000))
+        params["scale"] = round(factor, 3)
+        sigma_blur = rng.uniform(0.0, 1.5)  # ピンぼけ
+        image = blur(image, sigma_blur)
+        params["blur"] = round(sigma_blur, 2)
+        if rng.random() < 0.3:
+            length, direction = rng.randint(3, 9), rng.uniform(0, 180)
+            image = motion_blur(image, length, direction)
+            params["motion_blur"] = {"length": length, "angle": round(direction, 1)}
+        sigma_noise = rng.uniform(1.0, 8.0)
+        image = noise(image, rng, sigma_noise)
+        params["noise"] = round(sigma_noise, 2)
+        if rng.random() < 0.5:
+            amount = rng.uniform(0.3, 1.0)
+            image = sharpen(image, amount)
+            params["sharpen"] = round(amount, 2)
+        quality = rng.randint(60, 92)
 
     if quality is not None:  # JPEGの劣化は、保存するときにこの品質で保存して付ける（2回圧縮しないように）
         params["jpeg_quality"] = quality

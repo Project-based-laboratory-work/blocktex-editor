@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from common.ir import load_ir, validate
-from image_dataset.augment import STYLES, augment, crop, gaps, scale, viewer_frame, warp
+from image_dataset.augment import STYLES, augment, bend, crop, gaps, glare, motion_blur, random_corners, scale, shadow, viewer_frame, warp
 from image_dataset.build import DEFAULT_STYLE_WEIGHTS, build_one, parse_styles
 
 # 縦に並んだ3つのブロック（幅200 × 高さ300 の画像）
@@ -41,6 +41,60 @@ def test_warp_without_moving_corners_only_adds_margin():
     image, boxes = warp(IMAGE, BOXES, corners, margin=10, border=(0, 0, 0))
     assert image.shape[:2] == (320, 220)
     np.testing.assert_allclose(boxes, BOXES + 10, atol=1e-3)
+
+
+def test_warp_canvas_holds_the_whole_page_and_fills_with_paper():
+    for seed in range(20):
+        corners, params = random_corners(200, 300, random.Random(seed), max_angle=8.0, max_skew=0.02, max_keystone=0.15)
+        image, boxes = warp(IMAGE, BOXES, corners, margin=0, border=(250, 244, 230))
+        height, width = image.shape[:2]
+        assert (boxes[:, [0, 1]] >= 0).all() and (boxes[:, 2] <= width).all() and (boxes[:, 3] <= height).all()
+        # ページの外（傾けると隅にできる）は、机ではなく紙の色で埋まる。元の画像は白なので、暗いところは出ない
+        assert image.min() >= 230
+        assert abs(params["angle"]) <= 8.0
+
+
+def test_bend_moves_lines_and_boxes_together():
+    image = IMAGE.copy()
+    image[40:42, :] = 0  # 横の線を1本引く
+    bent, boxes = bend(image, BOXES, amount=10, fill=(255, 255, 255))
+    assert bent.shape[:2] == (320, 200)
+    # 端はほとんど動かず（上下に足した 10px 分だけ下がる）、真ん中は 10px さらに下がる
+    assert bent[50:52, 0].max() < 128 and bent[60:62, 100].max() < 128
+    # bbox は曲がった分も囲む。上の辺は一番動かない左右の端（x = 20, 180）、下の辺は一番動く真ん中に合わせる
+    assert boxes[0, 1] == pytest.approx(20 + 10 + 10 * np.sin(np.pi * 20.5 / 200), abs=0.5)
+    assert boxes[0, 3] == pytest.approx(60 + 10 + 10, abs=0.5)
+    np.testing.assert_allclose(boxes[:, [0, 2]], BOXES[:, [0, 2]])
+
+
+def test_bend_without_amount_changes_nothing():
+    bent, boxes = bend(IMAGE, BOXES, amount=0, fill=(255, 255, 255))
+    np.testing.assert_array_equal(bent, IMAGE)
+    np.testing.assert_allclose(boxes, BOXES)
+
+
+def test_shadow_and_glare_change_brightness():
+    gray = np.full((300, 200, 3), 128, dtype=np.uint8)
+    darker = shadow(gray, random.Random(0), strength=0.5, share=0.3)
+    assert darker.min() < 80 and darker.max() == 128  # 一部だけ暗くなる
+    brighter = glare(gray, random.Random(0), strength=0.6)
+    assert brighter.max() > 180 and brighter.min() == 128  # 一部だけ明るくなる
+    assert darker.shape == brighter.shape == gray.shape
+
+
+def test_motion_blur_keeps_brightness():
+    image = IMAGE.copy()
+    image[100:200, 80:120] = 0
+    blurred = motion_blur(image, 7, 30.0)
+    assert blurred.shape == image.shape
+    assert abs(float(blurred.mean()) - float(image.mean())) < 2
+
+
+def test_photo_has_no_desk():
+    for seed in range(5):
+        result = augment(IMAGE, [tuple(b) for b in BOXES], "photo", random.Random(seed))
+        assert "desk" not in result.params
+        assert 1000 <= max(result.image.shape[:2]) <= 2000  # 長い辺は 1000〜2000px
 
 
 def test_viewer_frame_adds_background_and_moves_boxes():

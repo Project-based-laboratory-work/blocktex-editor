@@ -5,6 +5,8 @@
     python -m operator_ai.score_all image_dataset/data/val --limit 5          # まず5枚で試す
     python -m operator_ai.score_all image_dataset/data/val                    # 全部の画像（時間がかかるので計算機サーバで）
     python -m operator_ai.score_all image_dataset/data/val --settings tesseract:base easyocr:up2
+    python -m operator_ai.score_all image_dataset/data/train --shard 0/4            # 4つに分けた0番目（同時に動かす用）
+    python -m operator_ai.score_all image_dataset/data/train --gpu --settings easyocr:base ...   # EasyOCR を GPU で
       → operator_ai/data/<データセット名>/scores.csv       採点表（1行 = 画像1枚 × 設定1つ）
         operator_ai/data/<データセット名>/ocr/<engine>/<preset>/<case>.ir.json   OCRの結果（次回はこれを使う。読み直すときは --force）
 
@@ -240,23 +242,42 @@ def run_ocr(engine: str, preset: str, image_path: str) -> OcrResult:
     return run_tesseract(preset, image_path) if engine == "tesseract" else run_easyocr(preset, image_path)
 
 
+def use_gpu_for_easyocr() -> None:
+    """easyocr_ocr の get_reader は gpu=False 固定なので、GPU があれば使う版に差し替える（読み取り方は同じ。
+    image_classifier/run_ocr.py と同じやり方。easyocr_ocr のコードは書き換えない）"""
+    from functools import lru_cache
+
+    from easyocr_ocr import ir_adapter
+
+    @lru_cache(maxsize=None)
+    def gpu_reader(langs: tuple[str, ...]):
+        import easyocr
+        import torch
+
+        return easyocr.Reader(list(langs), gpu=torch.cuda.is_available(), verbose=False)
+
+    ir_adapter.get_reader = gpu_reader
+
+
 class OcrCrashed(RuntimeError):
     """前回この画像・設定を読んでいる途中で、プロセスごと落ちた"""
 
 
-def load_or_run_ocr(cache_dir: Path, engine: str, preset: str, case: str, image_path: str, force: bool) -> OcrResult:
+def load_or_run_ocr(cache_dir: Path, engine: str, preset: str, case: str, image_path: str, force: bool,
+                    retry_crashed: bool = False) -> OcrResult:
     """保存したOCRの結果を読む。無ければ読んで、かかった秒数を params["seconds"] に入れて保存する。
 
     EasyOCR はライブラリの中で Segmentation fault を起こすことがあり、例外で拾えずにプロセスごと止まる。
     読む前に目印（<case>.running）を置き、読み終えたら消す。目印が残っていれば前回そこで落ちたので、
     もう一度読まずに OcrCrashed にする（error 列に残り、もう一度実行すれば続きから進む）。--force なら読み直す。
+    retry_crashed なら目印があっても読み直す（計算機サーバでジョブが中断され、最初からやり直すとき）。
     """
     base = cache_dir / engine / preset
     para_path, line_path = base / f"{case}.ir.json", base / f"{case}.lines.ir.json"
     marker = base / f"{case}.running"
     if para_path.exists() and line_path.exists() and not force:
         return OcrResult(load_ir(str(para_path)), load_ir(str(line_path)))
-    if marker.exists() and not force:
+    if marker.exists() and not force and not retry_crashed:
         raise OcrCrashed("前回この画像を読んでいる途中でOCRが落ちた（Segmentation fault など）。読み直すには --force")
     base.mkdir(parents=True, exist_ok=True)
     marker.touch()
@@ -266,7 +287,7 @@ def load_or_run_ocr(cache_dir: Path, engine: str, preset: str, case: str, image_
     for doc, path in ((result.paragraphs, para_path), (result.lines, line_path)):
         doc.params["seconds"] = seconds
         save_ir(doc, str(path))
-    marker.unlink()
+    marker.unlink(missing_ok=True)
     return result
 
 
@@ -336,14 +357,29 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--limit", type=int, help="先頭からこの枚数だけ使う（試すとき）")
     parser.add_argument("--out", type=Path, help="出力先（既定は operator_ai/data/<データセット名>）")
     parser.add_argument("--force", action="store_true", help="保存したOCRの結果を使わず、読み直す")
+    parser.add_argument("--shard", default="0/1", metavar="I/N",
+                        help="全体を N 個に分けた I 番目（0 から）だけ読む。いくつも同時に動かすとき。"
+                             "表は scores.shard<I>of<N>.csv に書く。全部終わったら --shard なしでもう一度実行すると、"
+                             "保存したOCRの結果を使って scores.csv にまとめる（数分）")
+    parser.add_argument("--retry-crashed", action="store_true",
+                        help="「読んでいる途中で落ちた」目印があっても読み直す（計算機サーバでジョブが中断されたとき）")
+    parser.add_argument("--gpu", action="store_true",
+                        help="EasyOCR を GPU で動かす（GPU が無ければ CPU のまま）。Tesseract は CPU のまま")
     args = parser.parse_args(argv)
+    try:
+        index, count = (int(x) for x in args.shard.split("/"))
+        assert 0 <= index < count
+    except (ValueError, AssertionError):
+        parser.error("--shard は I/N の形（0 <= I < N）。例 --shard 0/4")
+    if args.gpu:
+        use_gpu_for_easyocr()
 
     settings = [(s, *parse_setting(s)) for s in args.settings]
-    truth_paths = sorted((args.dataset / "truth").glob("*.ir.json"))[: args.limit]
+    truth_paths = sorted((args.dataset / "truth").glob("*.ir.json"))[: args.limit][index::count]
     if not truth_paths:
         raise SystemExit(f"エラー: {args.dataset}/truth/ に正解がありません。")
     out = args.out or Path("operator_ai/data") / args.dataset.name
-    csv_path = out / "scores.csv"
+    csv_path = out / ("scores.csv" if count == 1 else f"scores.shard{index}of{count}.csv")
 
     rows: list[dict] = []
     total = len(truth_paths) * len(settings)
@@ -355,7 +391,7 @@ def main(argv: list[str] | None = None) -> Path:
         for n_setting, (setting, engine, preset) in enumerate(settings):
             row = {"case": case, "setting": setting, "engine": engine, "preset": preset, **case_tags, "error": None}
             try:
-                ocr = load_or_run_ocr(out / "ocr", engine, preset, case, image_path, args.force)
+                ocr = load_or_run_ocr(out / "ocr", engine, preset, case, image_path, args.force, args.retry_crashed)
                 row.update(score(ocr, truth))
             except Exception as e:  # 1枚の失敗で全体を止めない（report.json の error と同じ扱い）
                 row["error"] = f"{type(e).__name__}: {e}"

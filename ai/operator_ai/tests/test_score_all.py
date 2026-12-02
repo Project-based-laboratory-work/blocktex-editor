@@ -1,4 +1,5 @@
 import csv
+import shutil
 from pathlib import Path
 
 import pytest
@@ -157,3 +158,55 @@ def test_main_records_ocr_errors(tmp_path, monkeypatch):
     with open(csv_path, encoding="utf-8-sig") as f:
         row = next(csv.DictReader(f))
     assert row["error"] == "RuntimeError: tesseract not found" and row["cer_page"] == ""
+
+
+def test_shards_split_cases_and_merge_from_saved_ocr(tmp_path, monkeypatch):
+
+    calls = []
+
+    def fake_ocr(engine, preset, image_path):
+        calls.append(Path(image_path).name)
+        doc = IRDocument(source="x.png", extractor=engine, pages=[page(text(HEADING.bbox, "1 はじめに"))])
+        return score_all.OcrResult(doc, doc)
+
+    monkeypatch.setattr(score_all, "run_ocr", fake_ocr)
+    dataset = make_dataset(tmp_path / "ds")
+    for name in ("doc_000000_p2_v0", "doc_000000_p3_v0"):  # 同じ正解をあと2枚
+        shutil.copy(dataset / "truth" / "doc_000000_p1_v0.ir.json", dataset / "truth" / f"{name}.ir.json")
+    base = [str(dataset), "--settings", "tesseract:base", "--out", str(tmp_path / "out")]
+
+    first = score_all.main(base + ["--shard", "0/2"])
+    second = score_all.main(base + ["--shard", "1/2"])
+    assert first.name == "scores.shard0of2.csv" and second.name == "scores.shard1of2.csv"
+    with open(first, encoding="utf-8-sig") as f:
+        assert [r["case"] for r in csv.DictReader(f)] == ["doc_000000_p1_v0", "doc_000000_p3_v0"]  # 0, 2 番目
+    assert len(calls) == 3
+
+    merged = score_all.main(base)  # --shard なし: 保存したOCRの結果でまとめる（読み直さない）
+    with open(merged, encoding="utf-8-sig") as f:
+        assert len(list(csv.DictReader(f))) == 3
+    assert len(calls) == 3
+
+
+def test_bad_shard_is_rejected(tmp_path):
+    dataset = make_dataset(tmp_path / "ds")
+    with pytest.raises(SystemExit):
+        score_all.main([str(dataset), "--shard", "2/2"])
+
+
+def test_retry_crashed_reads_again_despite_marker(tmp_path, monkeypatch):
+    def fake_ocr(engine, preset, image_path):
+        doc = IRDocument(source="x.png", extractor=engine, pages=[page(text(HEADING.bbox, "1 はじめに"))])
+        return score_all.OcrResult(doc, doc)
+
+    monkeypatch.setattr(score_all, "run_ocr", fake_ocr)
+    dataset = make_dataset(tmp_path / "ds")
+    marker = tmp_path / "out" / "ocr" / "tesseract" / "base" / "doc_000000_p1_v0.running"
+    marker.parent.mkdir(parents=True)
+    marker.touch()  # 前のジョブが中断されて残った目印
+    args = [str(dataset), "--settings", "tesseract:base", "--out", str(tmp_path / "out")]
+    with open(score_all.main(args), encoding="utf-8-sig") as f:
+        assert "OcrCrashed" in next(csv.DictReader(f))["error"]
+    with open(score_all.main(args + ["--retry-crashed"]), encoding="utf-8-sig") as f:
+        assert next(csv.DictReader(f))["error"] == ""
+    assert not marker.exists()

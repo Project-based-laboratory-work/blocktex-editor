@@ -2,6 +2,8 @@
 
 **状態：進め方1〜3（採点表 `score_all.py`、分析 `analyze.py`）まで。val 全部（850枚）で採点・分析済み。学習版（進め方5、`train.py`）の1つ目ができた。** この README は、何を作るか・どう進めるか・誰が何を担当するかの共有用。
 
+> **2段のオペレータ（案、2026-12-02）**：このページ単位の設定選び（①）の後ろに、ブロックごとにモデル（文字・太字・表・数式・図）を決めて呼ぶ ② オペレータを足す。オペレータが返すのはラベル付きIRで、モデルの結果を IR に書くのはオペレータ。渡すもの・返すものは [DESIGN.md](DESIGN.md)、型は [pipeline.py](pipeline.py)。chihiro・ikumi とはまだ合意していない。
+
 画像（スクリーンショット）を1枚受け取り、その画像に一番合う OCR の設定を1つ選ぶ。
 選ぶ候補は、Tesseract の psm・前処理（[tesseract_ocr/presets.py](../tesseract_ocr/presets.py)）と EasyOCR（[easyocr_ocr/presets.py](../easyocr_ocr/presets.py)）。
 文字を読むのは今ある Tesseract・EasyOCR で、ブロックの種類（見出し・段落など）を決めるのは構造化器（[image_rule_based](../image_rule_based/README.md)）。
@@ -44,6 +46,37 @@ python -m pytest operator_ai
 OCRの結果は保存して使い回す（読み直すときは `--force`）。設定を足したときは、足した設定だけ読む。
 OCR がプロセスごと落ちた（Segmentation fault など）ときは、もう一度同じコマンドを実行すれば続きから読む。落ちた画像 × 設定は `error` 列に `OcrCrashed` と書いて飛ばす（読んでいる間だけ `<case>.running` という目印を置いて見分ける）。
 既定の設定は `score_all.py` の `DEFAULT_SETTINGS`（Tesseract・EasyOCR それぞれ base・invert・up2 など5つずつ）。
+
+### 大きいデータを採点する（train。Tesseract は手元、EasyOCR は IS計算サーバの GPU）
+
+val で測った時間（854枚）は、Tesseract の5設定で約0.8時間、EasyOCR の5設定で約6.4時間。EasyOCR は GPU で約5倍速くなる。
+IS計算サーバでは「GPU が主に使われないジョブは止められることがある」（利用ガイド 2.3）ので、CPU だけで動く Tesseract は手元で読む。
+
+```bash
+# 手元（Mac）: Tesseract の5設定を6つに分けて同時に読む（10コアで約3.5時間。OMP_THREAD_LIMIT=1 で1つが1コア）
+for i in 0 1 2 3 4 5; do OMP_THREAD_LIMIT=1 python -m operator_ai.score_all image_dataset/data/train --shard $i/6 \
+  --settings tesseract:base tesseract:invert tesseract:up2 tesseract:psm6 tesseract:psm11 > operator_ai/data/train/tess_shard$i.log 2>&1 & done
+
+# 計算機サーバ: コードと画像を送り（rsync）、ログインノードで1回だけ環境を作り、ジョブを投げる
+bash operator_ai/server/setup.sh                       # ai/.venv-server（torch の CUDA 版・easyocr）と EasyOCR のモデル
+mkdir -p operator_ai/data/server-logs
+sbatch -J opai_easy -p a100_1g --gres=gpu:1g.10gb:1 --qos=low --array=0-5 operator_ai/server/score_easyocr.sbatch image_dataset/data/train 6
+
+# 終わったら、サーバの operator_ai/data/train/ocr/easyocr/ を手元の同じ場所に持ってきて（「読んでいる途中」の目印は除く）、
+# --shard なしでまとめる（OCR は読み直さず採点だけ。5613枚で約23分）
+rsync -a --exclude '*.running' <サーバ>:blocktex-editor/ai/operator_ai/data/train/ocr/easyocr/ operator_ai/data/train/ocr/easyocr/
+python -m operator_ai.score_all image_dataset/data/train
+```
+
+- `--shard I/N`：画像を N 個に分けた I 番目だけ読む。表は `scores.shard<I>of<N>.csv`。OCR の結果は同じフォルダに保存するので、最後に `--shard` なしで実行すると、読み直さずに `scores.csv` にまとめる
+- `--gpu`：EasyOCR を GPU で動かす（`easyocr_ocr` は `gpu=False` 固定なので、`image_classifier/run_ocr.py` と同じく差し替える。`easyocr_ocr` のコードは変えない）
+- `--retry-crashed`：「読んでいる途中」の目印があっても読み直す。サーバの low のジョブは中断されると最初からやり直すため。`score_easyocr.sbatch` は、EasyOCR が Segmentation fault で落ちたらその画像を飛ばして続ける
+- サーバが混んでいるときは、空いているパーティションを `sinfo`・`squeue` で見て選ぶ（2026-11-30 は a100・pro_6000 が埋まっていて、a100_1g の MIG で動かした）
+- 2026-11-30 に train（seed 0、5613枚・2000文書）を全部採点した。Tesseract は手元で約3.5時間、EasyOCR はサーバで6つに分けて約3時間（同時に動いたのは2つ）。エラー 0 行。正解が空の28枚は `analyze.py` と同じく外れるので、学習に使うのは5585枚
+- 2026-12-01 に train2（seed 3、2000文書・5556枚）を足した。作り方は `python -m image_dataset.build --out image_dataset/data/train2 --docs 2000 --seed 3`（約6分）、採点は train と同じ（`train` を `train2` に替える）。val は seed 1、test は seed 2 なので重ならない。エラー 0 行
+- 2026-12-02 に train3（seed 4、4000文書・11287枚）を足した。作り方は `python -m image_dataset.build --out image_dataset/data/train3 --docs 4000 --seed 4`、採点は train と同じ（Tesseract は手元で8つに分けて約3時間、EasyOCR はサーバで8つに分けた）。最後に `--shard` なしでまとめる作業は1つの処理で順に採点し直すので、11287枚で約2時間45分かかった。エラー 0 行。正解が空の画像を外すと、学習に使うのは train ＋ train2 ＋ train3 で22353枚・8000文書
+- VPN がつながらないときに EasyOCR を手元の CPU で読むと、1時間に約140枚（M4、2つに分けて同時に）。train3 全部だと約3日半かかるので、サーバの GPU を使う
+- train の EasyOCR は GPU、val・test は CPU で読んだ。同じ easyocr 1.7.2 だが、torch の版（2.15 と 2.14）と GPU / CPU の違いで、結果がわずかに変わることがある
 
 ### 採点表の列
 
@@ -214,6 +247,14 @@ cp operator_ai/data/test/scores.csv operator_ai/data/test/features.csv operator_
 | `char_height` / `char_height_rel` | 文字の高さ（px、連結成分の高さの中央値）/ 画像の高さに対する割合 | dpi × 縮小率との相関 0.85 |
 | `n_chars` | 文字くらいの大きさの連結成分の数 | |
 | `center_gap` | ページの真ん中に、左右に文字があってすき間が縦に通っている行の割合（2段組の手がかり） | **弱い**。0.5 で分けると段組みとの一致は約7割 |
+| `contrast` | 文字と地の明るさの差（0〜1）。2026-11-30 に追加（以下同じ。実験2） | |
+| `bg_noise` | 地の明るさのばらつき（JPEG の劣化・模様） | |
+| `band_brightness` | ビューアの帯の明るさ（帯が無ければ地と同じ） | |
+| `sharpness` | 文字のまわりのラプラシアンの絶対値の平均 ÷ コントラスト（文字のくっきりさ。縮小でぼけると変わる） | 学習版で一番よく使われる（重要度 0.23） |
+| `stroke_width` | 線の太さ（文字の画素の数 ÷ 縁の画素の数 × 2） | ほぼ 2 のまま。あまり分かれない |
+| `char_height_iqr` | 文字の高さのばらつき（四分位範囲、px） | |
+| `line_gap_rel` | 文字の行のすき間の中央値 ÷ 文字の高さ | |
+| `saturation` | 色の鮮やかさの平均（セピアなどの背景） | |
 
 各ファイルを作り直すとき（natsuko）:
 
@@ -226,18 +267,26 @@ python -m operator_ai.analyze operator_ai/results/val/scores.csv
 
 ## 学習版を作る（進め方5）
 
-[train.py](train.py)。特徴量（`features.py`）から設定ごとの点を予想するモデル（scikit-learn のランダムフォレスト・決定木）を学習し、予想が一番小さい設定を選ぶ。scikit-learn が要る（`pip install scikit-learn`。`ai/requirements.txt` にはまだ入れていない）。
+[train.py](train.py)。特徴量（`features.py`）から設定ごとの点を予想するモデル（scikit-learn の ExtraTrees・決定木）を学習し、予想が一番小さい設定を選ぶ。正確には、点そのものではなく「単独ベスト（`tesseract:up2`）との点の差」を予想させる（下の「精度を上げる実験」の実験1）。scikit-learn が要る（`pip install scikit-learn`。`ai/requirements.txt` にはまだ入れていない）。
 
 ```bash
+# 本命（実験6）: train ＋ train2（約1万1千枚）で学習してモデルを保存し、学習に使っていない val で測る（合わせて1分くらい）
+python -m operator_ai.train --scores operator_ai/data/train/scores.csv operator_ai/data/train2/scores.csv \
+                            --features operator_ai/data/train/features.csv operator_ai/data/train2/features.csv
+python -m operator_ai.evaluate operator_ai.train:choose      # → results/val/analysis/train_holdout.md
+
 python -m operator_ai.train                    # ai/ で。val で交差検証して点数を出し、val 全部で学習したモデルを operator_ai/data/models/train.joblib に保存（数秒）
 python -m operator_ai.train --model tree       # 決定木（深さ4）。木を書き出すので、ルール版の参考にもなる
-python -m operator_ai.train --weight 0.9       # CER の重みを変える（既定は仮の 0.92。下の「CER と f1 の重み（仮）」）
+python -m operator_ai.train --weight 0.9       # CER の重みを変える（既定は仮の 0.94。下の「CER と f1 の重み（仮）」）
 python -m operator_ai.train --sweep            # 重みをいくつか試して、仮の決め方で1つ選ぶ（学習・保存はしない。約30秒）
 ```
 
 - 学習で予想する点 ＝ w × CER ＋（1 − w）×（1 − f1）（`evaluate --weights` と同じ）。w は CER の重み
 - val の点数は**交差検証**で出す。文書（`doc_XXXXXX`）ごとに5つに分け、1つを抜いて残りで学習し、抜いた文書で選ぶ。同じ文書のページ・別バージョンは似ているので、学習と評価に分けない
-- 保存したモデルは `operator_ai.train:choose`（特徴量の dict → 設定の名前）で使える。**val で `evaluate` にかけない**（val で学習したので、実力より良く出る）。test にかけるのは、学習版の調整が終わってから1回だけ
+- モデルは ExtraTrees（ランダムフォレストの仲間。分かれ目の値もランダムに決める。木300本、葉5枚以上。実験5・6）。`--model forest` の名前はそのまま
+- `--scores`・`--features` はいくつか並べられる（同じ順で）。どのデータも文書の名前が `doc_000000` から始まるので、2つ目からは名前の前にフォルダ名を付けて分ける（`train2_doc_000000_p1_v0`）
+- 保存したモデルは約150MB（`operator_ai/data/models/`、git 管理外）
+- 保存したモデルは `operator_ai.train:choose`（特徴量の dict → 設定の名前）で使える。**val で学習したモデルは val で `evaluate` にかけない**（実力より良く出る）。train で学習したモデルなら val にかけてよい。test にかけるのは、学習版の調整が終わってから1回だけ
 
 ### CER と f1 の重み（仮）
 
@@ -248,10 +297,14 @@ python -m operator_ai.train --sweep            # 重みをいくつか試して�
 - 理由：オペレータは「設定を選び分けないとき（いつも単独ベストで読む）」より良くするためのもの。使う人から見ると、段落の切り方が今より悪くなると、ブロックをつないだり分けたりする手間が増える。だから f1 は「今より悪くしない」を最低ラインにして、その上で文字の読み取りを良くする
 - 比べる相手の f1 は、**同じ画像で測った単独ベストの f1**（val なら 0.565。test では値が変わる）
 - **評価で使う（ルール版・学習版の両方）**：まず f1 が単独ベスト以上かを見て、満たすものどうしを `cer_page` で比べる。重み w は使わない
-- **学習版の学習で使う**：学習には数字の重みが要るので、`train --sweep` で選ぶ。重みを 1.0〜0.7 で試し、どの乱数（3通り）でも交差検証の f1 が単独ベスト以上になる重みのうち、`cer_page` の平均が一番良いものを選ぶ。val では **w = 0.92**（`results/val/analysis/train_sweep.md`）。0.90〜0.94 は `cer_page` がほぼ同じ（0.1161〜0.1162）で、どれを選んでも結果はほとんど変わらない
+- **学習版の学習で使う**：学習には数字の重みが要るので、`train --sweep` で選ぶ。重みを 1.0〜0.7 で試し、どの乱数（3通り）でも交差検証の f1 が単独ベスト以上になる重みのうち、`cer_page` の平均が一番良いものを選ぶ。最初の train.py では val で **w = 0.92**（`results/val/analysis/train_sweep.md`）。0.90〜0.94 は `cer_page` がほぼ同じ（0.1161〜0.1162）で、どれを選んでも結果はほとんど変わらない
+- 実験4のあと：train の中の交差検証で同じ決め方をして w = 0.9（val は見ていない）
+- 実験6のあと（今の train.py）：train ＋ train2 の中の交差検証で **w = 0.94**（val は見ていない）。これを `train.py` の既定にした
 - f1 が単独ベストより少しでも下がったら「×」にしている。乱数で f1 が 0.002 くらいぶれるので、少しの低下は許すかどうかも相談したい
 
-### val での結果（交差検証、850枚・300文書、2026-11-30）
+### val での結果（最初の train.py。交差検証、850枚・300文書、2026-11-30）
+
+**下の「精度を上げる実験」の前の結果**。今の train.py の結果は、その実験6。
 
 `results/val/analysis/train.md`（ランダムフォレスト、w = 0.92）、`train_tree.md`（決定木、w = 0.92）、`train_sweep.md`（重みを選んだ表）。
 
@@ -269,6 +322,41 @@ python -m operator_ai.train --sweep            # 重みをいくつか試して�
 - 学習版の結果は乱数でぶれる（w = 0.92 で `cer_page` 0.1150〜0.1182）。比べるときは乱数何通りかの平均で見る
 - 決定木（深さ4）では単独ベストを上回らない
 - 重要度は `char_height`（0.58）が飛び抜けて大きく、次が `width`・`n_chars`（約0.11）
+
+### 精度を上げる実験（2026-11-30）
+
+[experiments.py](experiments.py)（`python -m operator_ai.experiments 1`〜`7`）。結果は `results/val/analysis/experiments/exp1.md`〜`exp7.md`。
+
+ものさしは上の「CER と f1 の重み（仮）」：やり方ごとに重み w を試し、**f1 が単独ベスト以上**になる中で `cer_page` が一番良い w の結果で比べる。実験1〜3は val の交差検証（文書ごとに5分割、乱数3通りの平均）。実験4〜7は train で学習して val で測る（w も train の中だけで選ぶ）。
+
+| 実験 | 試したこと | 一番良かったもの | cer_page | f1 | 差の埋まり具合 |
+|---|---|---|---|---|---|
+| （前） | 最初の train.py（点を予想・特徴量12個） | | 0.1161 | 0.572 | 8% |
+| 1 | 何を予想させるか（点 / up2 との差）、どの設定から選ぶか（2・3・4・10設定） | **up2 との差を予想・10設定から** | 0.1114 | 0.567 | 20% |
+| 2 | 特徴量を8個足す（コントラスト・背景のざらつき・**くっきり度 `sharpness`**・線の太さなど。12 → 20個） | 20個 | 0.1096 | 0.568 | 25% |
+| 3 | ランダムフォレストの設定（葉の大きさ、見る特徴量の数）、慎重さ（margin） | 葉1（CER）、特徴量 sqrt（f1） | 0.1079 | 0.572 | 30% |
+| 4 | 学習データを増やす：train（5585枚・2000文書）で学習、val で測る | 差を予想・20個・特徴量 sqrt（w = 0.9） | 0.1075 | **0.584** | 31% |
+| 5 | モデルの種類（ExtraTrees・勾配ブースティング・木1000本） | **ExtraTrees**・全部の特徴量（w = 0.9） | 0.1055 | 0.583 | 36% |
+| 6 | **学習データをさらに増やす**：train ＋ train2（11112枚・4000文書） | ExtraTrees・葉5（w = 0.94） | **0.1037** | 0.574 | **41%** |
+| 7 | **学習データをもう一度増やす**：train ＋ train2 ＋ train3（22353枚・8000文書） | ExtraTrees・葉2（w = 0.94） | 0.1038 | 0.574 | 41%（葉5は39%） |
+| 今 | 今の train.py（実験6のやり方を train ＋ train2 で学習。乱数1通り）を val で測る | | 0.1041 | 0.573 | 40% |
+| 参考 | ルール版（chihiro、PR #67） | | 0.1125 | 0.579 | 18% |
+| 参考 | 単独ベスト `tesseract:up2` / オラクル | | 0.1191 / 0.0813 | 0.565 / 0.468 | 0% / 100% |
+
+わかったこと:
+- **差を予想させるのが一番効いた**（8% → 20%）。点そのものを予想すると、「どの設定でも難しい画像」の点の大きさを覚えるのに力を使ってしまう。差なら、設定どうしの違いだけを覚えればよい
+- 足した特徴量では **`sharpness`（文字のくっきり度）の重要度が一番**（0.225）。ほかの足した特徴量は小さいが、全部入れても悪くならなかった
+- 実験3は val で何度も選び直したので、val に合わせすぎている心配があった。実験4は **重みも train の中だけで選び、val は測るのにしか使っていない**。それでも実験3と同じくらい（30〜31%）出たので、合わせすぎではなかった
+- 実験4では、葉5（B+、0.1078）・葉1（0.1076）・特徴量 sqrt（0.1075）の CER はほぼ同じ。f1 が一番高い sqrt を `train.py` に入れた
+- 最初の train.py のやり方（点を予想・12個）は、train で学習しても 9%。データを増やすだけでは足りず、やり方を変えたのが効いた
+- 学習データの量（実験4、sqrt）：文書 300 → 600 → 1200 → 2000 個で、差の埋まり具合は 18% → 21% → 26% → 31%。まだ伸びていたので、train2 を作った
+- 実験5：**ExtraTrees が一番**（31% → 36%）。勾配ブースティングは 18〜25% で、ランダムフォレストより悪い。木を1000本に増やしても変わらない
+- 実験6（ExtraTrees、2つの train の文書を混ぜて切る）：文書 500 → 1000 → 2000 → 3000 → 4000 個で、24% → 28% → 35% → 38% → 42%。**4000個でもまだ伸びている**。葉の大きさ（2・5・10）の違いは 0.0005 くらいで、ぶれの中
+- 実験7（ExtraTrees・葉5、3つの train の文書を混ぜて切る）：文書 1000 → 2000 → 4000 → 6000 → 8000 個で、27% → 36% → 35% → 39% → 39%。**4000個を超えるとほとんど伸びない**。8000個で学習しても、train ＋ train2（4000個）の 40〜41% と同じくらい。実験6の「4000個でまだ伸びている」は、文書の選び方によるぶれ（同じ4000個でも 35〜42%）の中だった。これ以上はデータの量ではなく、特徴量（画像のどこを見るか）を良くしないと伸びなさそう
+- データが増えるほど train の中で選ぶ w が大きく（CER 寄りに）なり、f1 は単独ベストとの差が小さくなる（0.584 → 0.574。単独ベストは 0.565）
+- 今の train.py（train ＋ train2 で学習）を val で測ると `cer_page` 0.1041、f1 0.573（`results/val/analysis/train_holdout.md`）。暗いページ（208枚）で 0.181 → 0.134、英語（73枚）で 0.173 → 0.145 と、単独ベストより良くなる
+- **ルール版より CER・f1 の両方で良い**（val）。ただし重みの決め方は仮で、chihiro と相談していない。test では、まだ測っていない
+- test で測る前に、test の特徴量を測り直す（20個に増えたため。`results/test/features.csv` はまだ12個）
 
 ## 進め方
 
@@ -311,7 +399,11 @@ ai/operator_ai/
   analyze.py     # 進め方 2・3：単独ベスト・オラクル、条件ごとの勝ち負けの表（済み）
   rules.py       # 進め方 4：ルール版
   train.py       # 進め方 5：学習版（1つ目。ランダムフォレスト・決定木）
+  experiments.py # 進め方 5：学習版の精度を上げる実験（実験1〜4。結果は results/val/analysis/experiments/）
+  server/        # IS計算サーバで EasyOCR を GPU で読む（setup.sh・score_easyocr.sbatch）
   predict.py     # 推論の入口。画像 → 設定を選ぶ → OCR → IR
+  pipeline.py    # 2段のオペレータの入出力の形（Plan・Block。案）
+  DESIGN.md      # オペレータが返すもの・モデルとの受け渡し（案）
   data/          # 採点表・OCRの結果・学習済みモデル（.gitignore）
   results/       # チームで共有する採点表・特徴量・分析（git に入れる）。test/ はルールができるまで見ない
   tests/
@@ -357,7 +449,7 @@ ai/operator_ai/
 ## 未決事項
 
 - CER と f1 の重み：CER が良くなる代わりに、f1 がどこまで悪くなってよいか（例：f1 は単独ベストより下げない）
-  - natsuko の仮の案（2026-11-30）：「f1 を単独ベストより下げない中で CER を良くする」。学習版の重みは w = 0.92。上の「CER と f1 の重み（仮）」。chihiro と相談して決める
+  - natsuko の仮の案（2026-11-30）：「f1 を単独ベストより下げない中で CER を良くする」。学習版の重みは w = 0.94（train ＋ train2 で選んだ。最初は val で 0.92）。上の「CER と f1 の重み（仮）」。chihiro と相談して決める
   - 決め方の案（検討中）：val でいろいろな重みを試して（`evaluate --weights`）、test を開く前にメインの重みを1つ決めて書いておく。最終報告ではほかの重みの結果も並べる
   - 決めた重みは、ルール版・学習版の両方の評価に同じものを使う（案）
 - 目標の数字（例：ルール版で単独ベストを上回る、学習版で差の半分以上を埋める）
@@ -368,6 +460,14 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-02 | DESIGN.md・pipeline.py・README で使っていた「係」を「モデル」に揃えた（chihiro の資料の「太字のモデル」に合わせる） | natsuko |
+| 2026-12-02 | [DESIGN.md](DESIGN.md) に、太字のほかのモデル（文字・表・数式・図）への渡すもの・返すもの、全部のモデルに共通の決めごと、呼ぶ順、失敗したときに IR に書くものを足した。文字のモデル・数式のモデルの呼び方は叩き台。図はモデルを呼ばず、今ある `common/figures.py` で切り抜く。**chihiro・ikumi とはまだ合意していない** | natsuko（案） |
+| 2026-12-02 | オペレータを2段（① ページ単位・② ブロック単位）にする案と、オペレータが返すもの（ラベル付きIR）・モデルとの受け渡しの案を [DESIGN.md](DESIGN.md)・[pipeline.py](pipeline.py) に書いた。太字のモデルとの受け渡しは chihiro の bold_detector の設計に合わせた（IR の `bold`・`runs` を書くのはオペレータ）。`runs` は行を上下の重なりで対応させる・`bold: false` は書かない・本文の箱が3つ未満なら呼ばない、は natsuko の案。**chihiro・ikumi とはまだ合意していない** | natsuko（案） |
+| 2026-12-02 | 実験7。train3（seed 4、4000文書）を作って採点した。train ＋ train2 ＋ train3（8000文書）で学習しても、val の差の埋まり具合は 39〜41% で、train ＋ train2 と変わらなかった。`train.py` と保存したモデル（train ＋ train2 で学習）は変えていない。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
+| 2026-12-01 | 実験5・6。train2（seed 3、2000文書）を作って採点した。`train.py` を ExtraTrees・w = 0.94 に変え、`--scores`・`--features` をいくつか並べられるようにした。train ＋ train2 で学習して val で `cer_page` 0.1041・f1 0.573（差の埋まり具合 40%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
+| 2026-11-30 | 学習版の精度を上げる実験1〜4（`experiments.py`）。`train.py` を、up2 との差を予想・特徴量20個・`max_features="sqrt"`・w = 0.9 に変えた。train（5585枚）で学習するのを本命にした。val で `cer_page` 0.1078・f1 0.583（差の埋まり具合 30%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
+| 2026-11-30 | 特徴量を8個足した（`features.py`、12 → 20個）。val・train は測り直した。test はまだ | natsuko |
+| 2026-11-30 | train（seed 0）を全部採点した（Tesseract は手元、EasyOCR は IS計算サーバの GPU）。`score_all` に `--shard`・`--gpu`・`--retry-crashed`、`server/` を追加 | natsuko |
 | 2026-11-30 | CER と f1 の重みの**仮の案**を書いた（「f1 を単独ベストより下げない中で CER を良くする」、学習版は w = 0.92）。`train --sweep` を追加。**chihiro とはまだ相談していない** | natsuko（案） |
 | 2026-11-30 | 学習版（進め方5）の1つ目 `train.py` を追加（ランダムフォレスト・決定木、文書ごとの交差検証）。CER の重み w の既定 1.0 は仮で、重みはまだ決めていない | natsuko |
 | 2026-11-22 | `evaluate.py` に `--weights`（CER と f1 の重みをいくつか試して比べる）を追加。重みはまだ決めていない | natsuko |
