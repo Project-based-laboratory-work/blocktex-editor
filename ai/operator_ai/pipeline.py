@@ -37,6 +37,7 @@ class Line:
 
     text: str
     bbox: Bbox  # 0〜1（IR と同じ）
+    confidence: float | None = None  # OCR の自信度（0〜1）。取れなければ None
 
 
 @dataclass

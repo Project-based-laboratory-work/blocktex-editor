@@ -61,6 +61,23 @@
 
 太字の結果を `runs` にするときは、文字のモデルが返した**行**を使う（下の「太字のモデル」）。そのため文字のモデルは行の数を変えない。
 
+## レイアウト解析が作るもの（natsuko、[layout.py](layout.py)）
+
+`analyze_image(image_path) -> list[Block]`（読み順）。中身は [README の「レイアウト解析」](README.md#レイアウト解析2段のオペレータ2026-12-02)。
+
+| 項目 | レイアウト解析が入れるもの |
+|---|---|
+| `bbox`・`kind` | up2 の段落（text）と、罫線から見つけた表（table）・図（figure）・枠付きのコード（text） |
+| `route` | 仮の値：text / table / figure / code（枠付きのコードだけ）。math と枠の無い code は ② オペレータが決める |
+| `lines` | up2 の行。① が別の OCR を選んだときは `attach_lines` で ① の行に入れ替える。図は `None` |
+| `label`・`is_body` | 入れない（文字のモデルと ② オペレータが入れる） |
+
+そのあと ② オペレータの振り分け（[route.py](route.py) の `assign_routes(blocks, image)`、画像1枚なら `route_image(image_path)`）が、`route` を text / code / math / table / figure に決め直す。
+
+- 数式・コードの切れ端は1つのブロックにまとめる。`lines` は中の行を上から順に並べたもの
+- **OCR が何も読まなかった数式は、`lines=[]`（文字なし）の math のブロックになる。** 数式のモデルは画像を切り抜いて読むので困らない。IR の `text` は空文字にする
+- 数字の並ぶ罫線の無い表は `kind="table"`・`route="table"` になる
+
 ## ② オペレータの中の振り分け（`Plan`・`Block`）
 
 ② オペレータは、まずブロックごとに回す先を決めた一覧（`Plan`）を作り、それを見て各モデルを呼ぶ。
@@ -184,7 +201,7 @@ latex = read_math(crop)  # -> str | None
 
 ## まだ決めていないこと
 
-- レイアウト解析（natsuko）が `Block.lines` に入れる行の箱を、① が選んだ OCR から取る方法（EasyOCR は検出の箱を行とみなす案）
-- ② オペレータが code・math・table・figure を見分けるルール（natsuko）
+- ① が EasyOCR を選んだときの行の箱（`attach_lines` は、EasyOCR の検出の箱を1行とみなして入れる。本物のスクショで確かめる）
+- ② オペレータが code・math・table を見分けるルールは1つ目ができた（route.py）。val だけで決めたので、本物のスクショと test で確かめる（natsuko）
 - 本文の箱の選び方の数字（±15%）は、本物のスクショで確かめて決める
 - 文字のモデル・数式のモデルの関数の名前と置き場所（各モデルの担当が決める）
