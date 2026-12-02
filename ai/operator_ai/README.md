@@ -72,6 +72,8 @@ python -m operator_ai.score_all image_dataset/data/train
 - サーバが混んでいるときは、空いているパーティションを `sinfo`・`squeue` で見て選ぶ（2026-11-30 は a100・pro_6000 が埋まっていて、a100_1g の MIG で動かした）
 - 2026-11-30 に train（seed 0、5613枚・2000文書）を全部採点した。Tesseract は手元で約3.5時間、EasyOCR はサーバで6つに分けて約3時間（同時に動いたのは2つ）。エラー 0 行。正解が空の28枚は `analyze.py` と同じく外れるので、学習に使うのは5585枚
 - 2026-12-01 に train2（seed 3、2000文書・5556枚）を足した。作り方は `python -m image_dataset.build --out image_dataset/data/train2 --docs 2000 --seed 3`（約6分）、採点は train と同じ（`train` を `train2` に替える）。val は seed 1、test は seed 2 なので重ならない。エラー 0 行
+- 2026-12-02 に train3（seed 4、4000文書・11287枚）を足した。作り方は `python -m image_dataset.build --out image_dataset/data/train3 --docs 4000 --seed 4`、採点は train と同じ（Tesseract は手元で8つに分けて約3時間、EasyOCR はサーバで8つに分けた）。最後に `--shard` なしでまとめる作業は1つの処理で順に採点し直すので、11287枚で約2時間45分かかった。エラー 0 行。正解が空の画像を外すと、学習に使うのは train ＋ train2 ＋ train3 で22353枚・8000文書
+- VPN がつながらないときに EasyOCR を手元の CPU で読むと、1時間に約140枚（M4、2つに分けて同時に）。train3 全部だと約3日半かかるので、サーバの GPU を使う
 - train の EasyOCR は GPU、val・test は CPU で読んだ。同じ easyocr 1.7.2 だが、torch の版（2.15 と 2.14）と GPU / CPU の違いで、結果がわずかに変わることがある
 
 ### 採点表の列
@@ -321,9 +323,9 @@ python -m operator_ai.train --sweep            # 重みをいくつか試して�
 
 ### 精度を上げる実験（2026-11-30）
 
-[experiments.py](experiments.py)（`python -m operator_ai.experiments 1`〜`6`）。結果は `results/val/analysis/experiments/exp1.md`〜`exp6.md`。
+[experiments.py](experiments.py)（`python -m operator_ai.experiments 1`〜`7`）。結果は `results/val/analysis/experiments/exp1.md`〜`exp7.md`。
 
-ものさしは上の「CER と f1 の重み（仮）」：やり方ごとに重み w を試し、**f1 が単独ベスト以上**になる中で `cer_page` が一番良い w の結果で比べる。実験1〜3は val の交差検証（文書ごとに5分割、乱数3通りの平均）。実験4〜6は train で学習して val で測る（w も train の中だけで選ぶ）。
+ものさしは上の「CER と f1 の重み（仮）」：やり方ごとに重み w を試し、**f1 が単独ベスト以上**になる中で `cer_page` が一番良い w の結果で比べる。実験1〜3は val の交差検証（文書ごとに5分割、乱数3通りの平均）。実験4〜7は train で学習して val で測る（w も train の中だけで選ぶ）。
 
 | 実験 | 試したこと | 一番良かったもの | cer_page | f1 | 差の埋まり具合 |
 |---|---|---|---|---|---|
@@ -334,6 +336,7 @@ python -m operator_ai.train --sweep            # 重みをいくつか試して�
 | 4 | 学習データを増やす：train（5585枚・2000文書）で学習、val で測る | 差を予想・20個・特徴量 sqrt（w = 0.9） | 0.1075 | **0.584** | 31% |
 | 5 | モデルの種類（ExtraTrees・勾配ブースティング・木1000本） | **ExtraTrees**・全部の特徴量（w = 0.9） | 0.1055 | 0.583 | 36% |
 | 6 | **学習データをさらに増やす**：train ＋ train2（11112枚・4000文書） | ExtraTrees・葉5（w = 0.94） | **0.1037** | 0.574 | **41%** |
+| 7 | **学習データをもう一度増やす**：train ＋ train2 ＋ train3（22353枚・8000文書） | ExtraTrees・葉2（w = 0.94） | 0.1038 | 0.574 | 41%（葉5は39%） |
 | 今 | 今の train.py（実験6のやり方を train ＋ train2 で学習。乱数1通り）を val で測る | | 0.1041 | 0.573 | 40% |
 | 参考 | ルール版（chihiro、PR #67） | | 0.1125 | 0.579 | 18% |
 | 参考 | 単独ベスト `tesseract:up2` / オラクル | | 0.1191 / 0.0813 | 0.565 / 0.468 | 0% / 100% |
@@ -347,6 +350,7 @@ python -m operator_ai.train --sweep            # 重みをいくつか試して�
 - 学習データの量（実験4、sqrt）：文書 300 → 600 → 1200 → 2000 個で、差の埋まり具合は 18% → 21% → 26% → 31%。まだ伸びていたので、train2 を作った
 - 実験5：**ExtraTrees が一番**（31% → 36%）。勾配ブースティングは 18〜25% で、ランダムフォレストより悪い。木を1000本に増やしても変わらない
 - 実験6（ExtraTrees、2つの train の文書を混ぜて切る）：文書 500 → 1000 → 2000 → 3000 → 4000 個で、24% → 28% → 35% → 38% → 42%。**4000個でもまだ伸びている**。葉の大きさ（2・5・10）の違いは 0.0005 くらいで、ぶれの中
+- 実験7（ExtraTrees・葉5、3つの train の文書を混ぜて切る）：文書 1000 → 2000 → 4000 → 6000 → 8000 個で、27% → 36% → 35% → 39% → 39%。**4000個を超えるとほとんど伸びない**。8000個で学習しても、train ＋ train2（4000個）の 40〜41% と同じくらい。実験6の「4000個でまだ伸びている」は、文書の選び方によるぶれ（同じ4000個でも 35〜42%）の中だった。これ以上はデータの量ではなく、特徴量（画像のどこを見るか）を良くしないと伸びなさそう
 - データが増えるほど train の中で選ぶ w が大きく（CER 寄りに）なり、f1 は単独ベストとの差が小さくなる（0.584 → 0.574。単独ベストは 0.565）
 - 今の train.py（train ＋ train2 で学習）を val で測ると `cer_page` 0.1041、f1 0.573（`results/val/analysis/train_holdout.md`）。暗いページ（208枚）で 0.181 → 0.134、英語（73枚）で 0.173 → 0.145 と、単独ベストより良くなる
 - **ルール版より CER・f1 の両方で良い**（val）。ただし重みの決め方は仮で、chihiro と相談していない。test では、まだ測っていない
@@ -452,6 +456,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-02 | 実験7。train3（seed 4、4000文書）を作って採点した。train ＋ train2 ＋ train3（8000文書）で学習しても、val の差の埋まり具合は 39〜41% で、train ＋ train2 と変わらなかった。`train.py` と保存したモデル（train ＋ train2 で学習）は変えていない。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
 | 2026-12-01 | 実験5・6。train2（seed 3、2000文書）を作って採点した。`train.py` を ExtraTrees・w = 0.94 に変え、`--scores`・`--features` をいくつか並べられるようにした。train ＋ train2 で学習して val で `cer_page` 0.1041・f1 0.573（差の埋まり具合 40%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
 | 2026-11-30 | 学習版の精度を上げる実験1〜4（`experiments.py`）。`train.py` を、up2 との差を予想・特徴量20個・`max_features="sqrt"`・w = 0.9 に変えた。train（5585枚）で学習するのを本命にした。val で `cer_page` 0.1078・f1 0.583（差の埋まり具合 30%）。**重みの決め方は仮のまま（chihiro とはまだ相談していない）** | natsuko |
 | 2026-11-30 | 特徴量を8個足した（`features.py`、12 → 20個）。val・train は測り直した。test はまだ | natsuko |

@@ -380,7 +380,44 @@ def exp6(val_cases, settings, val_feats) -> str:
     ])
 
 
-EXPERIMENTS = {"1": exp1, "2": exp2, "3": exp3, "4": exp4, "5": exp5, "6": exp6}
+TRAIN3 = Path("operator_ai/data/train3")  # 追加の train（seed 4、4000文書）。git 管理外
+
+
+def exp7(val_cases, settings, val_feats) -> str:
+    """学習データをもう一度増やす: train ＋ train2 ＋ train3（8000文書）で学習し、val で測る"""
+    train_cases, train_feats = load_trains(settings, (TRAIN, TRAIN2, TRAIN3))
+    configs = [
+        Config("ExtraTrees・葉5（今の train.py）", target="diff", model="extra"),
+        Config("ExtraTrees・葉2", target="diff", model="extra", forest={"min_samples_leaf": 2}),
+        Config("ExtraTrees・葉5・木600本", target="diff", model="extra", forest={"n_estimators": 600}),
+    ]
+    results = [holdout(c, train_cases, train_feats, val_cases, val_feats, settings) for c in configs]
+    docs = sorted({document(c.name) for c in train_cases})
+    np.random.default_rng(0).shuffle(docs)
+    curve = []
+    for n in (1000, 2000, 4000, 6000, len(docs)):
+        keep = set(docs[:n])
+        sub = [c for c in train_cases if document(c.name) in keep]
+        r = holdout(configs[0], sub, train_feats, val_cases, val_feats, settings)
+        curve.append({"train の文書": len(keep), "train の画像": len(sub), "w": r["w"],
+                      "cer_page": round(r["cer"], 4), "f1": round(r["f1"], 4), "f1 ≥ 単独ベスト": "○" if r["ok"] else "×",
+                      "差の埋まり具合": f"{r['gap']:.0%}"})
+    best = single_best(val_cases, settings)
+    return "\n".join([
+        "# 実験7：学習データをもう一度増やす（train ＋ train2 ＋ train3 で学習し、val で測る）", "",
+        f"- 学習：train（seed 0、2000文書）＋ train2（seed 3、2000文書）＋ train3（seed 4、4000文書）、"
+        f"画像 {len(train_cases)} 枚・文書 {len(docs)} 個。val（seed 1）・test（seed 2）とは別の文書",
+        "- 測り方は実験4〜6と同じ（重み w は train の中の交差検証で選び、train 全部で学習して val の850枚で測る。乱数3通りの平均）",
+        "",
+        f"基準（val）: 単独ベスト `{best}`（cer_page {pooled(val_cases, lambda c: best):.4f}、"
+        f"f1 {team_scores([c.settings[best] for c in val_cases])['f1']}）。"
+        f"オラクル cer_page {pooled(val_cases, lambda c: c.best(settings)):.4f}。",
+        "", "## やり方ごとの結果（val）", "", holdout_table(results), "",
+        f"## 学習データの量を変える（{configs[0].name}。3つの train の文書を混ぜて切る）", "", md_table(curve), "",
+    ])
+
+
+EXPERIMENTS = {"1": exp1, "2": exp2, "3": exp3, "4": exp4, "5": exp5, "6": exp6, "7": exp7}
 
 
 def main(argv: list[str] | None = None) -> str:
