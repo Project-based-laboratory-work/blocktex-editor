@@ -15,21 +15,28 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw
 
 # 文書に入れられるもの。見出し・段落・箇条書きはいつも入る
-FEATURES = ["title", "decoration", "table", "figure", "math", "code", "two_column", "page_number", "header", "fonts"]
+FEATURES = ["title", "decoration", "table", "figure", "math", "code", "two_column", "page_number", "header", "fonts", "layout"]
 
-PREAMBLE = r"""\documentclass[uplatex,a4paper,%(size)s%(columns)s]{jsarticle}
-\usepackage[dvipdfmx]{graphicx}
+PREAMBLE = r"""%(documentclass)s
+%(geometry)s\usepackage%(graphicx)s{graphicx}
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{listings}
-%(fonts)s\newcommand{\mk}[1]{\leavevmode\special{pdf:dest (#1) [@thispage /XYZ @xpos @ypos null]}}
+%(fonts)s\newcommand{\mk}[1]{\leavevmode%(mark)s}
 %(pagestyle)s
-\begin{document}
+%(probe)s\begin{document}
 """
 
 # ページ番号もヘッダーも出さない（ページをまたぐブロックの範囲に入らないように）
 NO_PAGE_STYLE = r"\pagestyle{empty}"
+# layout の文書では、\maketitle がタイトルのページに付ける plain なども空にする（article はタイトルのページに番号を出す）
+NO_PAGE_STYLE_ALL = r"""\makeatletter
+\let\ps@plain\ps@empty
+\let\ps@plainfoot\ps@empty
+\let\ps@plainhead\ps@empty
+\makeatother
+\pagestyle{empty}"""
 # ページ番号・ヘッダーを出し、その前後に目印を置く。jsarticle の \maketitle は1ページ目を plainfoot / plainhead にするので、
 # それも同じにする（1ページ目だけ目印が無い、とならないように）
 PAGE_STYLE = r"""\makeatletter
@@ -76,12 +83,16 @@ class Fonts:
     mono: str = "default"
     t1: bool = False
 
-    def preamble(self) -> str:
-        """\\begin{document} の前に足す行（何も変えなければ空）"""
+    def preamble(self, layout: "Layout | None" = None) -> str:
+        """\\begin{document} の前に足す行（何も変えなければ空）。和文の書体の切り替え方はエンジンで変わる
+        （dvipdfmx はマップ、LuaLaTeX は luatexja-preset。pdflatex は日本語を組まない）"""
         lines = [r"\usepackage[T1]{fontenc}"] if self.t1 else []
         lines += [tex for tex in (TEXT_FONTS[self.text][0], MONO_FONTS[self.mono]) if tex]
-        if JA_FONT_MAPS[self.ja]:
+        engine = layout.engine if layout else "uplatex"
+        if engine in DVI_ENGINES and JA_FONT_MAPS[self.ja]:
             lines.append(rf"\AtBeginDvi{{\special{{pdf:mapfile {JA_FONT_MAPS[self.ja]}}}}}")
+        elif engine == "lualatex" and self.ja in LUATEXJA_PRESETS and layout.cls not in ENGLISH_ONLY:
+            lines.append(rf"\usepackage[{LUATEXJA_PRESETS[self.ja]}]{{luatexja-preset}}")
         return "".join(line + "\n" for line in lines)
 
     def tags(self) -> dict[str, str]:
@@ -97,6 +108,126 @@ def random_fonts(rng: random.Random) -> Fonts:
     if t1 and text != "lmodern":
         mono = "courier"  # CM の等幅は T1 で組めない（lmodern は等幅も T1 の Latin Modern になる）
     return Fonts(ja=rng.choice(list(JA_FONT_MAPS)), text=text, mono=mono, t1=t1)
+
+
+# エンジン・文書クラス・組版（PDF読み込みの許可リストの段階2。ai/CONSTRAINTS.md）。
+# 目印の命令はエンジンごとに違うが、名前（b{番号}s など）と読み方（marks.py の resolve_names）は同じ
+MARK_COMMANDS = {
+    "dvipdfmx": r"\special{pdf:dest (#1) [@thispage /XYZ @xpos @ypos null]}",  # uplatex / platex。dvipdfmx に -C 0x0010
+    "lualatex": r"\pdfextension dest name{#1} xyz\relax",
+    "pdflatex": r"\pdfdest name{#1} xyz\relax",
+}
+DVI_ENGINES = {"uplatex", "platex"}  # DVI を出して dvipdfmx で PDF にするエンジン
+# 文書クラス → {エンジン: クラスのオプション}。article と pdflatex は日本語を組めないので英語の文書だけ
+CLASS_ENGINES = {
+    "jsarticle": {"uplatex": "uplatex,dvipdfmx", "platex": "dvipdfmx"},
+    "bxjsarticle": {"uplatex": "uplatex,dvipdfmx,ja=standard", "lualatex": "lualatex,ja=standard"},
+    "jlreq": {"uplatex": "uplatex,dvipdfmx", "lualatex": ""},
+    "ltjsarticle": {"lualatex": ""},
+    "article": {"pdflatex": "", "lualatex": ""},
+}
+ENGLISH_ONLY = {"article", "pdflatex"}
+# 文字サイズ。article は 10〜12pt だけ。jsarticle 系は 9pt・14pt も（\mag で文書全体を拡大・縮小する）
+CLASS_SIZES = {"article": ["10pt", "11pt", "12pt"]}
+SIZES = ["9pt", "10pt", "11pt", "12pt", "14pt"]
+PAPERS = ["a4", "a5", "b5", "letter"]
+PAPER_SIZES_MM = {"a4": (210, 297), "a5": (148, 210), "b5": (176, 250), "letter": (216, 279)}  # 縦向きの (幅, 高さ)
+# 組版が壊れない（表が段からはみ出したり、ページより長くなったりしない）組み合わせだけを選ぶための目安。
+# 1行（2段組なら1段）に入る全角の文字数と、1ページの行数がこれより少ない組み合わせは選び直す。
+# 日本語の2段組の論文は1段24字前後。A5 の2段組に 12pt（1段14字）で表が段からはみ出し、14pt・余白 30mm で表がページより長くなった
+MIN_CHARS_PER_LINE = 20
+MIN_LINES_PER_PAGE = 26
+MARGINS = {"geometry": None, "15mm": "15mm", "30mm": "30mm"}  # "geometry" は余白を指定しない（geometry の既定）
+GEOMETRY_TEXT_RATIO = 0.7  # geometry の既定の本文の幅・高さ（用紙に対する割合）
+LUATEXJA_PRESETS = {"ipaex": "ipaex", "ipa": "ipa", "haranoaji": "haranoaji"}  # 和文の書体（LuaLaTeX のとき）
+
+# 折り返す列（p{幅}）の幅を、行の幅（\linewidth）に対する割合で決める（1段組 / 2段組の段の中）。
+# layout を使う文書は用紙・文字サイズで行の幅が大きく変わるので、cm ではなく割合にする
+WRAP_WIDTH_RATIO = {False: 0.4, True: 0.45}
+MAX_NARROW_WRAP_COLS = 3  # layout の文書で、2段組の段の中に置く「折り返す列のある表」の列数の上限
+# \tabcolsep を測る目印。ページの頭に高さ0の箱で置くので、組版は変わらない
+# 1em（本文の文字1つ分）も測る。正解の範囲を、文書の文字の大きさに合わせて広げるため（ground_truth.py の scale）。
+# 本文には置かず、1ページ目を出力するときにページの左上に重ねる（本文に置くと、2段組の \maketitle が次のページから始まる）
+TABCOLSEP_PROBE = r"""\usepackage{atbegshi}
+\AtBeginShipoutNext{\AtBeginShipoutUpperLeft{%
+  \put(0,0){\mk{tcs}\hspace*{\tabcolsep}\mk{tce}}\put(0,-20){\mk{ems}\hspace*{1em}\mk{eme}}}}
+"""
+
+
+@dataclass
+class Layout:
+    """文書クラス・エンジン・用紙・文字サイズ・余白。2段組は FEATURES の two_column で決める"""
+    cls: str = "jsarticle"
+    engine: str = "uplatex"
+    paper: str = "a4"
+    landscape: bool = False
+    size: str = "10pt"
+    margin: str = "geometry"
+
+    @property
+    def dvi(self) -> bool:
+        return self.engine in DVI_ENGINES
+
+    def paper_options(self) -> list[str]:
+        return [f"{self.paper}paper", *(["landscape"] if self.landscape else [])]
+
+    def documentclass(self, two_column: bool) -> str:
+        size = f"fontsize={self.size}" if self.cls == "jlreq" else self.size
+        options = [CLASS_ENGINES[self.cls][self.engine], size, "twocolumn" if two_column else ""]
+        if self.cls == "bxjsarticle":
+            options += self.paper_options()  # \geometry で後から向きを変えると、本文の高さが縦向きのままでページからはみ出す
+        return rf"\documentclass[{','.join(o for o in options if o)}]{{{self.cls}}}"
+
+    def geometry(self) -> str:
+        """用紙・余白。jsarticle は \mag で拡大するので truedimen（用紙の大きさまで拡大されないように）。
+        bxjsarticle は geometry をクラスが読み込むので、余白だけを \geometry で指定する（用紙・向きはクラスのオプション）"""
+        options = self.paper_options()
+        if MARGINS[self.margin]:
+            options.append(f"margin={MARGINS[self.margin]}")
+        if self.cls == "bxjsarticle":
+            return rf"\geometry{{margin={MARGINS[self.margin]}}}" + "\n" if MARGINS[self.margin] else ""
+        if self.dvi:
+            options.append("dvipdfm")
+        if self.cls == "jsarticle":
+            options.append("truedimen")
+        return rf"\usepackage[{','.join(options)}]{{geometry}}" + "\n"
+
+    def fits(self, two_column: bool) -> bool:
+        """1行の文字数と1ページの行数が足りるか（目安。文字の大きさは指定の pt、行の間はその1.7倍とみる）"""
+        width, height = PAPER_SIZES_MM[self.paper]
+        if self.landscape:
+            width, height = height, width
+        margin = MARGINS[self.margin]
+        if margin is None:
+            text_w, text_h = width * GEOMETRY_TEXT_RATIO, height * GEOMETRY_TEXT_RATIO
+        else:
+            text_w, text_h = width - 2 * int(margin[:-2]), height - 2 * int(margin[:-2])
+        size_mm = float(self.size[:-2]) * 25.4 / 72
+        chars = text_w / size_mm / (2 if two_column else 1)
+        return chars >= MIN_CHARS_PER_LINE and text_h / (size_mm * 1.7) >= MIN_LINES_PER_PAGE
+
+    def tags(self) -> dict[str, str]:
+        return {
+            "cls": self.cls, "engine": self.engine, "paper": self.paper,
+            "orientation": "landscape" if self.landscape else "portrait", "font_size": self.size, "margin": self.margin,
+        }
+
+
+def random_layout(rng: random.Random, lang: str, two_column: bool = False) -> Layout:
+    """文書クラスとエンジンを選び、用紙・向き・文字サイズ・余白をランダムに選ぶ。
+    組版が壊れる組み合わせ（Layout.fits が False。小さい用紙の2段組に大きい文字など）は選び直す"""
+    pairs = [
+        (cls, engine) for cls, engines in CLASS_ENGINES.items() for engine in engines
+        if lang == "en" or not {cls, engine} & ENGLISH_ONLY
+    ]
+    cls, engine = rng.choice(pairs)
+    while True:
+        layout = Layout(
+            cls=cls, engine=engine, paper=rng.choice(PAPERS), landscape=rng.random() < 0.2,
+            size=rng.choice(CLASS_SIZES.get(cls, SIZES)), margin=rng.choice(list(MARGINS)),
+        )
+        if layout.fits(two_column):
+            return layout
 
 
 # 言語ごとの材料。英語の文書がASCIIだけになるように、英語側には日本語を入れない
@@ -152,23 +283,37 @@ CODE_SNIPPETS = [
 ]
 
 
-def page_style(page_number: bool, header: str | None) -> str:
-    """ページ番号・ヘッダーの設定。どちらも無ければ何も出さない"""
+def page_style(page_number: bool, header: str | None, title_page_too: bool = False) -> str:
+    """ページ番号・ヘッダーの設定。どちらも無ければ何も出さない（title_page_too ならタイトルのページも）"""
     if not page_number and header is None:
-        return NO_PAGE_STYLE
+        return NO_PAGE_STYLE_ALL if title_page_too else NO_PAGE_STYLE
     head = rf"\hfil\mk{{hd\thepage s}}{header}\mk{{hd\thepage e}}" if header is not None else ""
     return PAGE_STYLE % {"head": head, "foot": PAGE_NUMBER_FOOT if page_number else ""}
 
 
 def preamble(
-    size: str = "11pt", two_column: bool = False, page_number: bool = False, header: str | None = None, fonts: Fonts | None = None
+    size: str = "11pt",
+    two_column: bool = False,
+    page_number: bool = False,
+    header: str | None = None,
+    fonts: Fonts | None = None,
+    layout: Layout | None = None,
 ) -> str:
-    """文書の頭（\\begin{document} まで）。header はヘッダー（柱）に出す文字。fonts を渡さなければ既定の書体"""
+    """文書の頭（\\begin{document} とその直後の \\tabcolsep を測る目印まで）。header はヘッダー（柱）に出す文字。
+    fonts を渡さなければ既定の書体。layout を渡さなければ jsarticle・uplatex・A4（size の文字サイズ）"""
+    if layout is None:
+        documentclass = rf"\documentclass[uplatex,a4paper,{size}{',twocolumn' if two_column else ''}]{{jsarticle}}"
+        geometry, dvi, probe = "", True, ""
+    else:
+        documentclass, geometry, dvi, probe = layout.documentclass(two_column), layout.geometry(), layout.dvi, TABCOLSEP_PROBE
     return PREAMBLE % {
-        "size": size,
-        "columns": ",twocolumn" if two_column else "",
-        "pagestyle": page_style(page_number, header),
-        "fonts": fonts.preamble() if fonts else "",
+        "documentclass": documentclass,
+        "geometry": geometry,
+        "graphicx": "[dvipdfmx]" if dvi else "",
+        "mark": MARK_COMMANDS["dvipdfmx" if dvi else layout.engine],
+        "pagestyle": page_style(page_number, header, title_page_too=layout is not None),
+        "fonts": fonts.preamble(layout) if fonts else "",
+        "probe": probe,
     }
 
 
@@ -191,6 +336,8 @@ class SourceBlock:
     col_rules: list[bool] | None = None
     row_rules: list[bool] | None = None
     col_widths: list[float | None] | None = None
+    # 列幅をPDFで測る、折り返す列の番号。その列の見出しのセルの両端に目印 cw{id}s / cw{id}e がある（make_dataset が col_widths を入れる）
+    measured_wrap_col: int | None = None
     files: dict[str, bytes] = field(default_factory=dict)  # コンパイルに要るファイル（図の画像）
 
 
@@ -281,9 +428,12 @@ def wrap_column_width(two_column: bool, size: str) -> float:
     return round(width_pt / A4_WIDTH_PT, 4)
 
 
-def table_blocks(rng: random.Random, lang: str, i: int, two_column: bool = False, size: str = "10pt") -> list[SourceBlock]:
+def table_blocks(
+    rng: random.Random, lang: str, i: int, two_column: bool = False, size: str = "10pt", measure: bool = False
+) -> list[SourceBlock]:
     """表（番号 i）とキャプション（番号 i+1）。列の揃え・罫線の種類をランダムに変え、正解の cells・揃え・罫線・列幅も持つ。
-    ときどき1列を幅指定（p{幅}）にして、セルの中で折り返させる。2段組では、ときどき段をまたぐ表（table*）にする"""
+    ときどき1列を幅指定（p{幅}）にして、セルの中で折り返させる。2段組では、ときどき段をまたぐ表（table*）にする。
+    measure なら、折り返す列の幅を行の幅に対する割合で決め、正解の列幅はコンパイルしたPDFで測る（measured_wrap_col）"""
     wide = two_column and rng.random() < 0.4
     cols = rng.randint(2, 4)
     n_body = rng.randint(2, 4)
@@ -291,6 +441,11 @@ def table_blocks(rng: random.Random, lang: str, i: int, two_column: bool = False
     aligns = [rng.choice("lcr") for _ in range(cols)]
     wrap_col = rng.randrange(cols) if rng.random() < 0.3 else None
     narrow = two_column and not wide  # 2段組の段の中に置く表
+    if measure and narrow and wrap_col is not None and cols > MAX_NARROW_WRAP_COLS:
+        # 狭い段に、折り返す列と数値の列を4つ並べると段からはみ出す（B5・10pt・余白15mm の2段組で、右の段に重なった）
+        cols = MAX_NARROW_WRAP_COLS
+        aligns = aligns[:cols]
+        wrap_col = min(wrap_col, cols - 1)
     wrap_cm = WRAP_WIDTH_CM[narrow]
     header = rng.sample(TABLE_WORDS[lang], cols)
     body = [
@@ -304,7 +459,12 @@ def table_blocks(rng: random.Random, lang: str, i: int, two_column: bool = False
     if wrap_col is not None:
         aligns[wrap_col] = "l"  # 折り返す列は左寄せ（エディタの p{} 列と同じ）
 
-    specs = [rf">{{\raggedright\arraybackslash}}p{{{wrap_cm}cm}}" if c == wrap_col else a for c, a in enumerate(aligns)]
+    wrap_width = rf"{WRAP_WIDTH_RATIO[narrow]}\linewidth" if measure else f"{wrap_cm}cm"
+    specs = [rf">{{\raggedright\arraybackslash}}p{{{wrap_width}}}" if c == wrap_col else a for c, a in enumerate(aligns)]
+    # 測るときは、折り返す列の見出しのセルの左端と右端に目印を置く（\hfill でセルの右端まで押す）
+    header_tex = [
+        rf"{mark(f'cw{i}s')}{word}\hfill{mark(f'cw{i}e')}" if measure and c == wrap_col else word for c, word in enumerate(header)
+    ]
     rule = "|" if style == "grid" else ""
     spec = rule + rule.join(specs) + rule
     top, middle, bottom = {
@@ -313,7 +473,7 @@ def table_blocks(rng: random.Random, lang: str, i: int, two_column: bool = False
         "hline": (r"\hline", r"\hline", r"\hline"),
         "none": (None, None, None),
     }[style]
-    lines = [*([top] if top else []), " & ".join(header) + r" \\", *([middle] if middle else [])]
+    lines = [*([top] if top else []), " & ".join(header_tex) + r" \\", *([middle] if middle else [])]
     for k, row in enumerate(body):
         lines.append(" & ".join(row) + r" \\")
         if style == "grid" and k < n_body - 1:
@@ -325,7 +485,10 @@ def table_blocks(rng: random.Random, lang: str, i: int, two_column: bool = False
     row_rules = [has_rules, has_rules, *([style == "grid"] * (n_body - 1)), has_rules]
     col_rules = [style == "grid"] * (cols + 1)
     # 列幅は、折り返す列だけページの幅で割った値を入れ、ほかは None（IR の決まり）
-    col_widths = [wrap_column_width(narrow, size) if c == wrap_col else None for c in range(cols)] if wrap_col is not None else None
+    # 測るときは、折り返す列の値もいったん None にして、コンパイルしたPDFで測って入れる
+    col_widths = None
+    if wrap_col is not None:
+        col_widths = [wrap_column_width(narrow, size) if c == wrap_col and not measure else None for c in range(cols)]
 
     env = "table*" if wide else "table"
     tex = "\n".join([
@@ -343,7 +506,7 @@ def table_blocks(rng: random.Random, lang: str, i: int, two_column: bool = False
     table = SourceBlock(
         i, "table", None, tex, kind="table", own_line_marks=True, full_width=wide,
         text="\n".join(" ".join(row) for row in cells), cells=cells, aligns=aligns, col_rules=col_rules, row_rules=row_rules,
-        col_widths=col_widths,
+        col_widths=col_widths, measured_wrap_col=wrap_col if measure else None,
     )
     return [table, SourceBlock(i + 1, "caption", None, "", full_width=wide)]
 
@@ -420,13 +583,14 @@ def code_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
 
 
 def random_document(
-    rng: random.Random, lang: str, features: set[str] | None = None, fonts: Fonts | None = None
+    rng: random.Random, lang: str, features: set[str] | None = None, fonts: Fonts | None = None, layout: Layout | None = None
 ) -> tuple[str, list[SourceBlock]]:
     """ランダムな文書のTeXと、置いたブロックの一覧を返す。
 
     features（FEATURES のうち入れるもの）を渡すと、そのとおりに入れる（表なら1つ以上の節に表を置く）。
     渡さないときは、ときどきタイトル・著者・日付を置き、文中の装飾を混ぜる（表・図などは入れない）。
-    書体は fonts で決める（features の "fonts" は、呼ぶ側が random_fonts で選んで渡すための印）。
+    書体は fonts、文書クラス・エンジン・用紙・文字サイズは layout で決める（features の "fonts" / "layout" は、
+    呼ぶ側が random_fonts / random_layout で選んで渡すための印）。
     """
     if features is None:
         features = {"decoration"} | ({"title"} if rng.random() < TITLE_RATE else set())
@@ -435,7 +599,7 @@ def random_document(
         raise ValueError(f"不明な features {sorted(unknown)}（使えるのは {FEATURES}）")
     decorate = "decoration" in features
 
-    size = rng.choice(["10pt", "11pt", "12pt"])  # 表の列幅の正解が文字サイズで変わるので、先に決める
+    size = layout.size if layout else rng.choice(["10pt", "11pt", "12pt"])  # 表の列幅の正解が文字サイズで変わるので、先に決める
     blocks: list[SourceBlock] = []
     if "title" in features:
         blocks += title_blocks(rng, lang, 0)
@@ -451,7 +615,7 @@ def random_document(
             blocks.append(builder(rng, lang, len(blocks), decorate))
         extra = placed.get(section)
         if extra == "table":
-            blocks += table_blocks(rng, lang, len(blocks), "two_column" in features, size)
+            blocks += table_blocks(rng, lang, len(blocks), "two_column" in features, size, measure=layout is not None)
         elif extra == "figure":
             blocks += figure_blocks(rng, lang, len(blocks), "two_column" in features)
         elif extra == "math":
@@ -465,6 +629,7 @@ def random_document(
         "page_number" in features,
         HEADER_TEXT[lang] if "header" in features else None,
         fonts,
+        layout,
     )
     body = "\n\n".join(b.tex for b in blocks if b.tex)
     return head + body + "\n\\end{document}\n", blocks

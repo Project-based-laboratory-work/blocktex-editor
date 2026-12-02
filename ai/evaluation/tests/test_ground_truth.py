@@ -202,3 +202,12 @@ def test_clip_continuations_before_float_at_page_bottom():
     clip_continuations({1: para, 2: table}, pages)
     assert para[0].bottom == 650.0 - 2 * BASELINE_TOLERANCE
     assert para[1].top == 0.0
+
+
+def test_compile_commands_per_engine():
+    from evaluation.ground_truth import compile_commands
+
+    assert [c[0] for c in compile_commands("platex")] == ["platex", "dvipdfmx"]
+    assert "0x0010" in compile_commands("uplatex")[1]  # 目印を残す
+    assert [c[0] for c in compile_commands("lualatex")] == ["lualatex"]
+    assert [c[0] for c in compile_commands("pdflatex")] == ["pdflatex"]

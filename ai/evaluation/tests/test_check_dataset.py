@@ -7,7 +7,7 @@ from evaluation.check_dataset import check_case, main
 
 def test_dataset_without_problems(small_dataset, tmp_path, capsys):
     assert main([str(small_dataset)]) == 0
-    assert "入らない文字 0、重なる文字 0" in capsys.readouterr().out
+    assert "入らない文字 0、重なる文字 0（文字の無いページ 0）" in capsys.readouterr().out
 
 
 def test_finds_missing_and_overlapping_characters(small_dataset, tmp_path):

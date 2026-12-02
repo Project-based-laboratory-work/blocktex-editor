@@ -3,7 +3,8 @@ import random
 import pytest
 
 from evaluation.synth_doc import (
-    FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, figure_blocks, preamble, random_document, random_fonts, table_blocks, title_blocks,
+    ENGLISH_ONLY, FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, Layout, figure_blocks, preamble, random_document, random_fonts,
+    random_layout, table_blocks, title_blocks,
 )
 
 
@@ -126,3 +127,40 @@ def test_fonts_do_not_change_the_content():
     b = random_document(random.Random(5), "en", {"table", "fonts"}, Fonts(text="times"))
     assert a[0].split(r"\begin{document}")[1] == b[0].split(r"\begin{document}")[1]
     assert r"\usepackage{times}" in b[0] and r"\usepackage{times}" not in a[0]
+
+
+def test_layout_preamble_depends_on_engine():
+    dvi = preamble(layout=Layout(cls="jsarticle", engine="platex", paper="a5", size="14pt", margin="15mm"))
+    assert dvi.startswith(r"\documentclass[dvipdfmx,14pt]{jsarticle}")
+    assert r"\usepackage[a5paper,margin=15mm,dvipdfm,truedimen]{geometry}" in dvi  # \mag で用紙まで拡大されないように
+    assert r"\usepackage[dvipdfmx]{graphicx}" in dvi and r"\special{pdf:dest (#1)" in dvi
+    lua = preamble(two_column=True, layout=Layout(cls="jlreq", engine="lualatex", landscape=True, size="9pt"))
+    assert lua.startswith(r"\documentclass[fontsize=9pt,twocolumn]{jlreq}") and r"\pdfextension dest name{#1} xyz" in lua
+    assert r"\usepackage{graphicx}" in lua and "landscape" in lua
+    pdf = preamble(layout=Layout(cls="article", engine="pdflatex"))
+    assert r"\pdfdest name{#1} xyz" in pdf and r"\mk{tcs}" in pdf and r"\mk{ems}" in pdf  # \tabcolsep と 1em を測る目印
+    assert pdf.index(r"\mk{tcs}") < pdf.index(r"\begin{document}")  # 本文には置かない（ページの左上に重ねる）
+    assert r"\let\ps@plain\ps@empty" in pdf  # タイトルのページにも番号を出さない
+    # bxjsarticle は用紙と向きをクラスのオプションで渡す（\geometry で後から向きを変えると本文がはみ出す）
+    bxjs = preamble(layout=Layout(cls="bxjsarticle", engine="uplatex", paper="b5", landscape=True, margin="30mm"))
+    assert "b5paper,landscape]{bxjsarticle}" in bxjs and r"\geometry{margin=30mm}" in bxjs
+
+
+def test_random_layout_respects_language_and_fit():
+    for seed in range(100):
+        ja = random_layout(random.Random(seed), "ja", two_column=True)
+        assert not {ja.cls, ja.engine} & ENGLISH_ONLY  # article と pdflatex は日本語を組めない
+        assert ja.fits(two_column=True)
+    assert not Layout(paper="a5", size="14pt", margin="30mm").fits(two_column=True)  # 小さい用紙の2段組に大きい文字
+    assert Layout().fits(two_column=True)
+
+
+def test_layout_measures_wrapped_column():
+    for seed in range(50):
+        table, _ = table_blocks(random.Random(seed), "en", 3, measure=True)
+        if table.measured_wrap_col is not None:
+            break
+    k = table.measured_wrap_col
+    assert rf"p{{0.4\linewidth}}" in table.tex and r"\mk{cw3s}" in table.tex and r"\mk{cw3e}" in table.tex
+    assert table.col_widths == [None] * len(table.cells[0])  # 値はコンパイルしたPDFで測って入れる
+    assert table.aligns[k] == "l"
