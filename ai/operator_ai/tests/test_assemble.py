@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 
+import pytest
 from PIL import Image
 
 from common.ir import Element, validate
+from operator_ai import assemble
 from operator_ai.assemble import Models, bold_lines, bold_runs, build_ir
 from operator_ai.pipeline import Block, Line, Plan, TextResult
 
@@ -136,3 +138,75 @@ def test_table_and_math_models_get_crops(tmp_path):
     assert sizes == [(160, 30), (80, 30)]
     assert table.bbox == (0.1, 0.3, 0.9, 0.4) and table.cells == [["a", "b"]] and table.label == "table"
     assert math.tex == "x^2" and math.text == "x2"
+
+
+# ---------------------------------------------------------------------------
+# 入口（predict）とモデルの読み込み
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fresh_models(monkeypatch):
+    """読み込み済みのモデルを空にし、表のモデルを偽物に差し替える"""
+    monkeypatch.setattr(assemble, "_loaded", {})
+    calls = []
+
+    def fake_loader():
+        calls.append(1)
+        return lambda image, bbox: Element(kind="table", bbox=bbox, label="table", cells=[["a", "b"]])
+
+    def broken_loader():
+        raise ImportError("paddleocr が入っていない")
+
+    monkeypatch.setattr(assemble, "TABLE_MODELS", {"paddle": fake_loader, "broken": broken_loader, "none": None})
+    return calls
+
+
+def test_models_are_loaded_once(fresh_models):
+    first, errors = assemble.load_models("paddle")
+    second, _ = assemble.load_models("paddle")
+    assert errors == [] and first.read_table is second.read_table
+    assert len(fresh_models) == 1
+
+
+def test_none_table_calls_no_model(fresh_models):
+    models, errors = assemble.load_models("none")
+    assert models.read_table is None and errors == [] and fresh_models == []
+
+
+def test_unknown_table_model_is_rejected(fresh_models):
+    with pytest.raises(ValueError):
+        assemble.load_models("tatami")
+
+
+def table_plan(tmp_path):
+    path = tmp_path / "page.png"
+    Image.new("RGB", (200, 300), "white").save(path)
+    return plan([text_block(["表1 結果"]), Block(bbox=(0.1, 0.3, 0.9, 0.4), kind="table", route="table")], str(path))
+
+
+def test_predict_writes_table_model_result(fresh_models, tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "plan_image", lambda image_path, setting=None: table_plan(tmp_path))
+    doc = assemble.predict("page.png")
+    table = doc.pages[0].elements[1]
+    assert table.cells == [["a", "b"]] and table.bbox == (0.1, 0.3, 0.9, 0.4)
+    assert doc.params["table"] == "paddle" and "errors" not in doc.params
+    assert validate(doc) == []
+
+
+def test_predict_without_table_model_keeps_page(fresh_models, tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "plan_image", lambda image_path, setting=None: table_plan(tmp_path))
+    doc = assemble.predict("page.png", table="broken")
+    table = doc.pages[0].elements[1]
+    assert table.kind == "table" and table.cells is None
+    assert doc.params["errors"] == ["table:broken: ImportError: paddleocr が入っていない"]
+
+
+def test_table_text_joins_cells_like_truth():
+    el = Element(kind="table", bbox=(0, 0, 1, 1), label="table", cells=[["誤差", "XY-cut"], ["84.5", ""]])
+    assert assemble.table_text(el) == "誤差 XY-cut\n84.5 "
+
+
+def test_plain_table_is_one_without_wrapped_cells():
+    assert assemble.is_plain_table("出力 文書\n30.7 95.3\n67.3 65.8")
+    assert not assemble.is_plain_table("出力 結果\n20.0 その結果、パラメータを\n入力の誤差を述べる。")

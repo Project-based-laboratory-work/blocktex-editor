@@ -1,6 +1,6 @@
 # オペレータが返すもの・モデルとの受け渡し（設計・案）
 
-**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。ほかのモデルは、各モデルの担当が設計を始めるための叩き台。ikumi とはまだ合意していない。**
+**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。表・数式のモデルは natsuko が PaddleOCR で作る（下の表）。**
 **文字のモデルと太字のモデルの呼ぶ順（文字のモデルの中で太字のモデルを呼ぶ）と、`TextResult.bold` は chihiro の提案（2026-12-02「文字のモデルと太字のモデルの呼ぶ順（提案）」）で natsuko・chihiro が合意。**
 型は [pipeline.py](pipeline.py)。関数の名前・置き場所は各モデルの担当が決めてよい。**渡すもの・返すもの・決めごと**が合っていれば、オペレータ側で合わせる。
 
@@ -13,8 +13,8 @@
  → ② オペレータ（ブロック単位。ルール。ブロックごとに回す先 route を決める）
       ├ text   → 文字のモデル（chihiro。中で太字のモデル bold_detector も呼ぶ）
       ├ code   → 文字のモデル（chihiro。字下げの空白を戻す）
-      ├ table  → 表のモデル（ikumi の image_table）
-      ├ math   → 数式のモデル（ikumi の math_ocr）
+      ├ table  → 表のモデル（natsuko の paddle_table）
+      ├ math   → 数式のモデル（natsuko が PaddleOCR で作る。作っている途中）
       └ figure → モデルは呼ばない（IR に bbox だけ書く。切り抜きは後ろの common/figures.py）
  → オペレータが各モデルの結果を IR に書く
  → ラベル付きIR
@@ -22,9 +22,10 @@
 
 | 担当 | 作るもの |
 |---|---|
-| natsuko | ① オペレータ、レイアウト解析、② オペレータ（振り分け・各モデルを呼ぶ・IR に書く） |
+| natsuko | ① オペレータ、レイアウト解析、② オペレータ（振り分け・各モデルを呼ぶ・IR に書く）、表のモデル（paddle_table、PaddleOCR）、数式のモデル（PaddleOCR で作る） |
 | chihiro | 文字のモデル（コードを含む）、太字のモデル |
-| ikumi | 表のモデル、数式のモデル（今あるモデル。呼べる形と学習済みの重みをもらう） |
+
+表のモデルは 2026-12-02 に natsuko・chihiro が決めた（PR #71 のコメント）。数式のモデルは 2026-12-03 に natsuko が決めた（ikumi の math_ocr の重みはもらわない）。
 
 ## 全部のモデルに共通の決めごと
 
@@ -42,7 +43,7 @@
 - 1画像 ＝ 1ページ。`extractor="operator"`・`structurer="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
 - `elements` は読み順
 - 後ろはこれまでと同じ：`common/blocks.py` でエディタ用JSONにし、`common/figures.py` で図を切り抜く
-- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（`table_element` の `model`・`reader` は包む側で1回だけ読み込む）
+- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（モデルは包む側で1回だけ読み込む）。エディタ・評価の登録簿からは `predict(画像)` を呼び、使うモデルは `load_models` が名前から揃える
 
 | route | IR に書くもの | モデルを呼ばなかった・失敗したとき |
 |---|---|---|
@@ -177,25 +178,25 @@ results = judge(image_path, candidates=[...], body=[...])  # -> list[BoxResult]�
  "runs": [{"text": "1 はじめに", "bold": true}, {"text": "\nこれは本文です。"}]}
 ```
 
-## 表のモデル（ikumi の image_table）
+## 表のモデル（natsuko の paddle_table）
 
-今ある関数をそのまま呼ぶ。
+[paddle_table](../paddle_table/README.md) の `PaddleTable` を呼ぶ。返す形は ikumi の image_table の `table_element` と同じ。
 
 ```python
-from image_table.predict import table_element
-element = table_element(crop, model, bbox=block.bbox, reader=reader)  # -> Element（kind="table"、label="table"）
+from paddle_table.predict import PaddleTable
+table = PaddleTable()                            # 最初に1回だけ（重い。初回は学習済みの重み約 1.5GB をダウンロードする）
+element = table.element(crop, bbox=block.bbox)   # -> Element（kind="table"、label="table"、cells・aligns・row_rules・col_rules）
 ```
 
 - `crop`：オペレータが表の `bbox` で切り抜いた画像（PIL）
-- `model`：学習済みの表のモデル。ページごとではなく、最初に1回だけ読み込む。**重みを ikumi からもらう**
-- `reader`：EasyOCR の Reader（セルの中身を読む）。オペレータが最初に1回だけ作って渡す
 - 返ってきた `Element` をそのまま IR に書く（`bbox` は渡したもの）
+- [assemble.py](assemble.py) の `paddle_table_reader` が包み、`load_models(table="paddle")` が1回だけ読み込む。`predict(画像, table="none")` にすると表のモデルを呼ばない
+- PaddleOCR が入っていない・読み込めないときは、表のモデルを呼ばずにページを読み、理由を IR の `params["errors"]` に残す
+- 試験用の表 500 個で image_table（表AI ＋ EasyOCR）と比べ、形は同じ（0.990）、セルの文字 0.797 → 0.991、揃え 0.898 → 0.911 だったので paddle_table にした（[paddle_table の README](../paddle_table/README.md)）
 
-ikumi に確かめたいこと：`table_element` を外から呼んでよいか（今は `predict.py` の中の関数）。→ よい。下の「表・数式のモデルの呼び方」の `read_table` で包んだ（ikumi、2026-12-03）
+## 数式のモデル（natsuko、PaddleOCR。作っている途中）
 
-## 数式のモデル（ikumi の math_ocr）
-
-今は `math_ocr/predict.py` に外から呼べる関数が無い（`main` だけ）。次の形の関数がほしい。
+PaddleOCR の数式の認識（`FormulaRecognitionPipeline`）を使い、次の形の関数にする。
 
 ```python
 latex = read_math(crop)  # -> str | None
@@ -203,10 +204,12 @@ latex = read_math(crop)  # -> str | None
 
 - `crop`：オペレータが数式の `bbox` で切り抜いた画像（PIL）。ブロック1つが数式1つ（ディスプレイ数式）
 - 返すもの：LaTeX の文字列（`$` は含めない）。読めなかったら `None`
-- モデルは最初に1回だけ読み込む。**重みを ikumi からもらう**
+- モデルは最初に1回だけ読み込む（表のモデルと同じく `load_models` から）
 - 文中の数式（文字のブロックの中の数式、IR の `Run.tex`）はこの設計では扱わない
 
 ## 表・数式のモデルの呼び方（ikumi、[table_math.py](table_math.py)、2026-12-03）
+
+> 2026-12-03（natsuko）：表・数式は PaddleOCR 版（上の2つの節）を使うことにしたので、オペレータからはこの節の `table_math` は呼ばない。この節とファイルをどうするかは ikumi と相談する。
 
 上の2つは、`operator_ai.table_math` の `read_table`・`read_math` として `Models` にそのまま渡せる。
 
@@ -235,3 +238,4 @@ doc = build_ir(plan, Models(read_text=..., read_table=read_table, read_math=read
 - ② オペレータが code・math・table を見分けるルールは1つ目ができた（route.py）。val だけで決めたので、本物のスクショと test で確かめる（natsuko）
 - 本文の箱の選び方の数字（±15%・2 行以上・3 つ以上）は、本物のスクショで確かめて決める（chihiro。文字のモデルの中）
 - 文字のモデル・数式のモデルの関数の名前と置き場所（各モデルの担当が決める）
+- エディタから選べるようにする `evaluation/models.json` への登録（`entry` は `operator_ai.assemble:predict`、`input` は `image`）。natsuko のファイルではないので、登録を頼む

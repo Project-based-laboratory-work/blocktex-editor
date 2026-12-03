@@ -3,6 +3,9 @@
 
     python -m operator_ai.assemble 画像 [--out 出力.ir.json] [--ocr tesseract:invert]   # 1枚をラベル付きIRにする
     python -m operator_ai.assemble --eval val    # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
+    python -m operator_ai.assemble --eval val --table paddle   # 表のモデルをつないで、表の中身を採点する
+
+評価の登録簿（evaluation/models.json）・エディタからは predict(画像) を呼ぶ（表のモデルは既定で paddle_table）。
 
 流れ：① オペレータ（train.py のモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け
      → 文字だけ ① が選んだ OCR の行に入れ替える → 各モデルを呼んで IR を書く
@@ -204,8 +207,60 @@ def plan_image(image_path: str, setting: str | None = None) -> Plan:
 
 
 def run(image_path: str, models: Models | None = None, setting: str | None = None) -> IRDocument:
-    """入口：画像 → ラベル付きIR"""
+    """画像 → ラベル付きIR（呼ぶモデルを渡す）"""
     return build_ir(plan_image(image_path, setting), models)
+
+
+# ---------------------------------------------------------------------------
+# 入口（評価の登録簿 evaluation/models.json の entry から呼ぶ。エディタで画像を読み込んだときもここ）
+# ---------------------------------------------------------------------------
+
+def paddle_table_reader() -> ReadTable:
+    """表のモデル（paddle_table）。読み込みが重いので、load_models から1回だけ呼ぶ"""
+    from paddle_table.predict import PaddleTable
+
+    table = PaddleTable()
+    return lambda image, bbox: table.element(image, bbox=bbox)
+
+
+TABLE_MODELS: dict[str, Callable[[], ReadTable] | None] = {"paddle": paddle_table_reader, "none": None}
+
+_loaded: dict[str, Any] = {}  # 読み込んだモデル（名前 → モデル）。読み込めなかったときは理由の文字列
+
+
+def _load(key: str, loader: Callable[[], Any]) -> Any:
+    if key not in _loaded:
+        try:
+            _loaded[key] = loader()
+        except Exception as e:  # noqa: BLE001  モデルが無くてもページは読む（そのモデルを呼ばないだけ）
+            _loaded[key] = f"{key}: {type(e).__name__}: {e}"
+    return _loaded[key]
+
+
+def load_models(table: str = "paddle") -> tuple[Models, list[str]]:
+    """名前からモデルを揃える（2回目からは読み込み済みを使う）。読み込めなかったモデルは呼ばず、理由を返す"""
+    if table not in TABLE_MODELS:
+        raise ValueError(f"table={table!r} は無い（使えるのは {', '.join(TABLE_MODELS)}）")
+    errors: list[str] = []
+    read_table = None
+    loader = TABLE_MODELS[table]
+    if loader is not None:
+        got = _load(f"table:{table}", loader)
+        if isinstance(got, str):
+            errors.append(got)
+        else:
+            read_table = got
+    return Models(read_table=read_table), errors
+
+
+def predict(image_path: str, table: str = "paddle", ocr: str | None = None) -> IRDocument:
+    """画像1枚 → ラベル付きIR（1ページ）。table は表のモデル（paddle / none）、ocr を渡すと ① を飛ばす"""
+    models, errors = load_models(table)
+    doc = run(image_path, models, setting=ocr)
+    doc.params["table"] = table
+    if errors:
+        doc.params["errors"] = errors + doc.params.get("errors", [])
+    return doc
 
 
 # ---------------------------------------------------------------------------
@@ -216,16 +271,38 @@ LABELS_TO_REPORT = ("code", "math", "table", "figure")
 WAYS = {"up2": "OCR は up2 のまま", "chosen": "① が選んだ OCR の行に入れ替え"}
 
 
-def evaluate(dataset: str, limit: int | None = None) -> dict:
-    """モデルを呼ばない（全部「呼ばなかったとき」の書き方）ラベル付きIRを、正解と比べる。
-    OCR を up2 のままにしたときと、① が選んだ設定の行に入れ替えたときを並べる。ページ全体の CER も測る"""
+@dataclass
+class SavedCase:
+    """採点用の1枚分（OCR は score_all の保存から読む）"""
+
+    case: str
+    truth: IRDocument
+    image_path: Path
+    image: Any  # RGB の ndarray
+    paragraphs: Page  # up2 の段落
+    lines: Page  # up2 の行
+    setting: str  # ① が選んだ設定
+    chosen: Page | None  # ① が選んだ設定の行（up2 を選んだときは None）
+
+    def plan(self, way: str = "chosen") -> Plan:
+        """way="up2" は OCR を up2 のまま、"chosen" は ① が選んだ OCR の行に入れ替える"""
+        from operator_ai import layout
+
+        use = self.chosen if way == "chosen" else None
+        gt = self.truth.pages[0]
+        return Plan(image_path=str(self.image_path), width=int(gt.width), height=int(gt.height),
+                    ocr=":".join(layout.LAYOUT_OCR) if use is None else self.setting,
+                    blocks=plan_blocks(self.image, self.paragraphs, self.lines, use))
+
+
+def saved_cases(dataset: str, limit: int | None = None):
+    """データセットの画像を1枚ずつ、正解・保存した OCR・① が選んだ設定と一緒に返す"""
     import cv2
 
     from common.ir import load_ir
-    from evaluation.metrics import Counts, count_document, label_scores, summarize
     from operator_ai import layout
     from operator_ai.evaluate import load_features
-    from operator_ai.score_all import page_char_errors, parse_setting
+    from operator_ai.score_all import parse_setting
     from operator_ai.train import choose
 
     root = Path("image_dataset/data") / dataset
@@ -233,34 +310,44 @@ def evaluate(dataset: str, limit: int | None = None) -> dict:
     up2_dir = ocr_root.joinpath(*layout.LAYOUT_OCR)
     features = load_features(Path("operator_ai/results") / dataset / "features.csv")
     up2_name = ":".join(layout.LAYOUT_OCR)
+    for path in sorted((root / "truth").glob("*.ir.json"))[:limit]:
+        case = path.name.removesuffix(".ir.json")
+        image_path = next(root.glob(f"images/{case}.*"))
+        setting = choose(dict(features[case]))
+        chosen = None
+        if setting != up2_name:
+            chosen = load_ir(str(ocr_root.joinpath(*parse_setting(setting)) / f"{case}.lines.ir.json")).pages[0]
+        yield SavedCase(case=case, truth=load_ir(str(path)), image_path=image_path,
+                        image=cv2.cvtColor(cv2.imread(str(image_path)), cv2.COLOR_BGR2RGB),
+                        paragraphs=load_ir(str(up2_dir / f"{case}.ir.json")).pages[0],
+                        lines=load_ir(str(up2_dir / f"{case}.lines.ir.json")).pages[0],
+                        setting=setting, chosen=chosen)
+
+
+def evaluate(dataset: str, limit: int | None = None) -> dict:
+    """モデルを呼ばない（全部「呼ばなかったとき」の書き方）ラベル付きIRを、正解と比べる。
+    OCR を up2 のままにしたときと、① が選んだ設定の行に入れ替えたときを並べる。ページ全体の CER も測る"""
+    from evaluation.metrics import Counts, count_document, label_scores, summarize
+    from operator_ai.score_all import page_char_errors
+
     counts = {w: Counts() for w in WAYS}
     page = {w: [0, 0] for w in WAYS}  # [誤り, 文字数]
     picked: dict[str, int] = {}
     problems = 0
-    truths = sorted((root / "truth").glob("*.ir.json"))[:limit]
-    for path in truths:
-        case = path.name.removesuffix(".ir.json")
-        truth = load_ir(str(path))
+    n = 0
+    for saved in saved_cases(dataset, limit):
+        n += 1
+        truth = saved.truth
         gt = truth.pages[0]
-        image_path = next(root.glob(f"images/{case}.*"))
-        image = cv2.cvtColor(cv2.imread(str(image_path)), cv2.COLOR_BGR2RGB)
-        para = load_ir(str(up2_dir / f"{case}.ir.json")).pages[0]
-        lines = load_ir(str(up2_dir / f"{case}.lines.ir.json")).pages[0]
-        setting = choose(dict(features[case]))
-        picked[setting] = picked.get(setting, 0) + 1
-        chosen = None
-        if setting != up2_name:
-            chosen = load_ir(str(ocr_root.joinpath(*parse_setting(setting)) / f"{case}.lines.ir.json")).pages[0]
-        for way, use in (("up2", None), ("chosen", chosen)):
-            plan = Plan(image_path=str(image_path), width=int(gt.width), height=int(gt.height),
-                        ocr=up2_name if use is None else setting, blocks=plan_blocks(image, para, lines, use))
-            doc = build_ir(plan)
+        picked[saved.setting] = picked.get(saved.setting, 0) + 1
+        for way in WAYS:
+            doc = build_ir(saved.plan(way))
             problems += len(validate(doc))
             count_document(doc, truth, counts[way])
             e = page_char_errors(doc.pages[0], gt)
             page[way][0] += e["errors"]
             page[way][1] += e["chars"]
-    return {"n": len(truths), "problems": problems, "picked": picked,
+    return {"n": n, "problems": problems, "picked": picked,
             "summary": {w: summarize(c) for w, c in counts.items()},
             "page_cer": {w: e / max(n, 1) for w, (e, n) in page.items()},
             "labels": {k: v for k, v in label_scores(counts["chosen"]).items() if k in LABELS_TO_REPORT}}
@@ -283,6 +370,72 @@ def report(result: dict) -> str:
     return "\n".join(rows)
 
 
+def table_text(el: Element) -> str:
+    """表の要素の文字。正解（image_dataset）の表の text と同じく、セルを空白・行を改行でつなぐ"""
+    return "\n".join(" ".join(row) for row in el.cells or [])
+
+
+def is_plain_table(truth_text: str) -> bool:
+    """正解の表の text で、どの行も同じ数の語に分かれる（セルの中で折り返していないとみなせる）か。
+    正解の text は見た目の行で区切るので、折り返した表では行の数が表の行の数と合わない"""
+    counts = {len(line.split()) for line in truth_text.split("\n")}
+    return len(counts) == 1
+
+
+def evaluate_tables(dataset: str, limit: int | None = None, table: str = "paddle") -> dict:
+    """表のモデルをつないだときの表の中身を、正解と比べる（① が選んだ OCR の行に入れ替えたもの）。
+    image_dataset の正解の表には cells が無く、text（セルを空白・行を改行でつないだもの）だけなので、
+    表の文字の CER（空白・改行は無視）と、折り返しの無い表（is_plain_table）だけ行の数で比べる"""
+    import time
+
+    from evaluation.metrics import char_errors, match
+
+    models, errors = load_models(table)
+    if errors:
+        raise SystemExit(errors[0])
+    r = {"n": 0, "gt": 0, "pred": 0, "pairs": 0, "filled": 0, "plain": 0, "rows_ok": 0, "errors": 0, "chars": 0,
+         "model_errors": 0, "seconds": 0.0, "called": 0}
+    for saved in saved_cases(dataset, limit):
+        r["n"] += 1
+        plan = saved.plan("chosen")
+        n_tables = sum(b.route == "table" for b in plan.blocks)
+        start = time.perf_counter()
+        doc = build_ir(plan, models)
+        if n_tables:
+            r["seconds"] += time.perf_counter() - start
+            r["called"] += n_tables
+        r["model_errors"] += sum(e.startswith("table") for e in doc.params.get("errors", []))
+        preds = [el for el in doc.pages[0].elements if el.kind == "table"]
+        gts = [el for el in saved.truth.pages[0].elements if el.kind == "table" and el.text is not None]
+        r["pred"] += len(preds)
+        r["gt"] += len(gts)
+        for i, j in match([p.bbox for p in preds], [g.bbox for g in gts]):
+            p, g = preds[i], gts[j]
+            r["pairs"] += 1
+            r["filled"] += int(bool(p.cells))
+            if is_plain_table(g.text):
+                r["plain"] += 1
+                r["rows_ok"] += int(bool(p.cells) and len(p.cells) == len(g.text.split("\n")))
+            e, c = char_errors(table_text(p), g.text)
+            r["errors"] += e
+            r["chars"] += c
+    return r
+
+
+def report_tables(r: dict, table: str) -> str:
+    def ratio(a, b):
+        return f"{a / b:.3f}" if b else "—"
+
+    return "\n".join([
+        f"表のモデル: {table}",
+        "",
+        "| 正解の表 | 表と振り分けた数 | 対応した数 | 中身が入った割合 | 行の数が合う割合（折り返しの無い表） | 表の文字の CER | 1つあたりの時間 | モデルのエラー |",
+        "|---|---|---|---|---|---|---|---|",
+        f"| {r['gt']} | {r['pred']} | {r['pairs']} | {ratio(r['filled'], r['pairs'])} | {ratio(r['rows_ok'], r['plain'])}（{r['plain']}個） "
+        f"| {ratio(r['errors'], r['chars'])} | {ratio(r['seconds'], r['called'])} 秒 | {r['model_errors']} |",
+    ])  # fmt: skip
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="② オペレータ：振り分けたブロックからラベル付きIRを書く")
     parser.add_argument("image", nargs="?", help="IR にする画像")
@@ -290,7 +443,14 @@ def main() -> None:
     parser.add_argument("--ocr", help="OCR の設定（例 tesseract:invert）。省くと ① オペレータが選ぶ")
     parser.add_argument("--eval", help="採点するデータセット（例: val）")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--table", choices=list(TABLE_MODELS), default=None,
+                        help="表のモデル（省くと paddle）。--eval と一緒に使うと、表の中身を採点する")
     args = parser.parse_args()
+    if args.eval and args.table:
+        result = evaluate_tables(args.eval, args.limit, args.table)
+        print(f"{args.eval}（{result['n']}枚）\n")
+        print(report_tables(result, args.table))
+        return
     if args.eval:
         result = evaluate(args.eval, args.limit)
         print(f"{args.eval}（{result['n']}枚）\n")
@@ -298,7 +458,7 @@ def main() -> None:
         return
     if not args.image:
         parser.error("画像か --eval を指定してください")
-    text = json.dumps(to_dict(run(args.image, setting=args.ocr)), ensure_ascii=False, indent=2)
+    text = json.dumps(to_dict(predict(args.image, table=args.table or "paddle", ocr=args.ocr)), ensure_ascii=False, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     else:
