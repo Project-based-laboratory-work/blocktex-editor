@@ -49,6 +49,15 @@ PAGE_STYLE = r"""\makeatletter
 \makeatother
 \pagestyle{evalpage}"""
 PAGE_NUMBER_FOOT = r"\hfil\mk{pn\thepage s}\thepage\mk{pn\thepage e}\hfil"
+# fancyhdr で出すとき。目印は今までと同じ名前。\maketitle のページ（plain など）も同じ書式にする
+FANCY_PAGE_STYLE = r"""\usepackage{fancyhdr}
+\fancypagestyle{evalpage}{\fancyhf{}%(head)s%(foot)s\renewcommand{\headrulewidth}{%(rule)s}}
+\makeatletter
+\let\ps@plain\ps@evalpage
+\let\ps@plainfoot\ps@evalpage
+\let\ps@plainhead\ps@evalpage
+\makeatother
+\pagestyle{evalpage}"""
 HEADER_TEXT = {"ja": "評価用の文書", "en": "Evaluation document"}  # ヘッダー（柱）の文字。右寄せにする
 
 # 書体（PDF読み込みの許可リストの段階1。ai/CONSTRAINTS.md）。書体の名前に頼るルールが崩れないかを見るため。
@@ -236,12 +245,14 @@ def random_layout(rng: random.Random, lang: str, two_column: bool = False) -> La
 # sectsty は jsarticle 系・jlreq では使えない（パッケージがエラーで止める）ので article だけ
 HEADING_STYLES = ["plain", "starred", "titlesec", "sectsty"]
 HEADING_STYLE_CLASSES = {"sectsty": {"article"}}
-# 使う見出しは全部書式を決める（jlreq は見出しを独自に定義するので、決めていない \subsubsection が
-# titlesec の「No format for this command」で止まった）
+# 使う見出しは全部書式を決める。jlreq は見出しを独自に定義するので、決めていない \subsubsection が
+# titlesec の「No format for this command」で止まった。\paragraph も、決めないと jsarticle で「Entered in horizontal mode」で止まる
 TITLESEC = r"""\usepackage{titlesec}
 \titleformat{\section}{\Large\sffamily\bfseries}{\thesection}{1em}{}
 \titleformat{\subsection}{\large\sffamily\bfseries}{\thesubsection}{1em}{}
 \titleformat{\subsubsection}{\normalsize\sffamily\bfseries}{\thesubsubsection}{1em}{}
+\titleformat{\paragraph}[runin]{\normalfont\bfseries}{}{0pt}{}
+\titlespacing*{\paragraph}{0pt}{1ex plus .5ex}{1em}
 """
 SECTSTY = r"""\usepackage{sectsty}
 \allsectionsfont{\sffamily\centering}
@@ -254,6 +265,20 @@ ENUMITEM_OPTIONS = [
     ("enumerate", r"[label=(\arabic*), leftmargin=*, nosep]"),
     ("enumerate", r"[label=\alph*), itemsep=2pt]"),
 ]
+# コードの書き方: 今まで（verbatim・lstlisting）・fancyvrb の Verbatim・枠と行番号と背景色を付けた lstlisting。どれも code。
+# 正解の文字はソースの行（行番号は入れない）。minted は Pygments と -shell-escape が要るので使わない
+CODE_STYLES = ["plain", "fancyvrb", "listings"]
+# 行番号はコードの左の余白に組まれる。余白（xleftmargin）を取らないと、2段組の右の段で行番号が段の間に出て、
+# どちらの段の正解にも入らなかった
+FANCYVRB_OPTIONS = [
+    r"[frame=single,numbers=left,xleftmargin=2em]", r"[frame=lines,fontsize=\small]",
+    r"[numbers=left,numbersep=6pt,fontsize=\small,xleftmargin=2em]",
+]
+LISTINGS_STYLED = (
+    r"[basicstyle=\ttfamily\small,columns=fixed,numbers=left,numberstyle=\tiny,frame=single,"
+    r"backgroundcolor=\color{black!5},xleftmargin=2em,framexleftmargin=1.5em]"
+)
+RUN_IN_RATE = 0.2  # styles の文書で、段落の代わりに \paragraph{見出し語} から始まる段落を置く割合
 QUOTE_RATE = 0.3  # styles の文書で、段落の代わりに quote / quotation を置く割合
 LINK_RATE = 0.4   # styles の文書で、段落の最後に色・リンク・URL の文を足す割合
 LINK_SENTENCES = {
@@ -277,12 +302,23 @@ class Styles:
     lists: str = "itemize"
     quote: bool = False
     links: bool = False
+    tabularx: bool = False   # 表を tabularx にする（折り返す列を X に）。正解は table、X の列は左寄せ、列幅は持たない
+    code: str = "plain"      # CODE_STYLES のどれか
+    run_in: bool = False     # \paragraph{見出し語} から始まる段落を置く。正解は後ろの文と合わせて paragraph（見出し語は太字）
+    fancyhdr: bool = False   # ページ番号・ヘッダーを fancyhdr で出す。正解は今までどおり other
+    toc: bool = False        # 先頭に \tableofcontents を置く。正解は other。目次の中身を出すため2回コンパイルする
 
     def preamble(self, layout: "Layout | None" = None) -> str:
         """\\begin{document} の前に足す行。hyperref はほかのパッケージの後に読み込む決まりなので最後に置く"""
         lines = {"titlesec": TITLESEC, "sectsty": SECTSTY}.get(self.heading, "")
         if self.lists == "enumitem":
             lines += r"\usepackage{enumitem}" + "\n"
+        if self.tabularx:
+            lines += r"\usepackage{tabularx}" + "\n"
+        if self.code == "fancyvrb":
+            lines += r"\usepackage{fancyvrb}" + "\n"
+        if self.code == "listings" and not self.links:
+            lines += r"\usepackage{xcolor}" + "\n"  # lstlisting の背景色（links なら下で読み込む）
         if self.links:
             dvi = layout is None or layout.dvi
             # setpagesize=false: hyperref が用紙の大きさを書き込むと、jsarticle の \mag（11pt・12pt）の分だけ用紙が縮み、本文がはみ出す
@@ -291,13 +327,21 @@ class Styles:
         return lines
 
     def tags(self) -> dict[str, str | bool]:
-        return {"heading_style": self.heading, "list_style": self.lists, "has_quote": self.quote, "has_link": self.links}
+        return {
+            "heading_style": self.heading, "list_style": self.lists, "has_quote": self.quote, "has_link": self.links,
+            "has_tabularx": self.tabularx, "code_style": self.code, "has_run_in": self.run_in, "has_fancyhdr": self.fancyhdr,
+            "has_toc": self.toc,
+        }
 
 
 def random_styles(rng: random.Random, cls: str = "jsarticle") -> Styles:
     """見出し・箇条書きの書き方をランダムに選び、quote と色・リンクを入れるかを決める。文書クラスで使えないものは選ばない"""
     headings = [h for h in HEADING_STYLES if cls in HEADING_STYLE_CLASSES.get(h, {cls})]
-    return Styles(heading=rng.choice(headings), lists=rng.choice(LIST_STYLES), quote=rng.random() < 0.5, links=rng.random() < 0.5)
+    return Styles(
+        heading=rng.choice(headings), lists=rng.choice(LIST_STYLES), quote=rng.random() < 0.5, links=rng.random() < 0.5,
+        tabularx=rng.random() < 0.5, code=rng.choice(CODE_STYLES), run_in=rng.random() < 0.5, fancyhdr=rng.random() < 0.5,
+        toc=rng.random() < 0.3,
+    )
 
 
 # 言語ごとの材料。英語の文書がASCIIだけになるように、英語側には日本語を入れない
@@ -353,10 +397,17 @@ CODE_SNIPPETS = [
 ]
 
 
-def page_style(page_number: bool, header: str | None, title_page_too: bool = False) -> str:
-    """ページ番号・ヘッダーの設定。どちらも無ければ何も出さない（title_page_too ならタイトルのページも）"""
+def page_style(page_number: bool, header: str | None, title_page_too: bool = False, fancy: bool = False) -> str:
+    """ページ番号・ヘッダーの設定。どちらも無ければ何も出さない（title_page_too ならタイトルのページも）。
+    fancy なら fancyhdr で出す（ヘッダーがあれば下に線も引く）"""
     if not page_number and header is None:
         return NO_PAGE_STYLE_ALL if title_page_too else NO_PAGE_STYLE
+    if fancy:
+        return FANCY_PAGE_STYLE % {
+            "head": rf"\fancyhead[R]{{\mk{{hd\thepage s}}{header}\mk{{hd\thepage e}}}}" if header is not None else "",
+            "foot": r"\fancyfoot[C]{\mk{pn\thepage s}\thepage\mk{pn\thepage e}}" if page_number else "",
+            "rule": "0.4pt" if header is not None else "0pt",
+        }
     head = rf"\hfil\mk{{hd\thepage s}}{header}\mk{{hd\thepage e}}" if header is not None else ""
     return PAGE_STYLE % {"head": head, "foot": PAGE_NUMBER_FOOT if page_number else ""}
 
@@ -382,7 +433,7 @@ def preamble(
         "geometry": geometry,
         "graphicx": "[dvipdfmx]" if dvi else "",
         "mark": MARK_COMMANDS["dvipdfmx" if dvi else layout.engine],
-        "pagestyle": page_style(page_number, header, title_page_too=layout is not None),
+        "pagestyle": page_style(page_number, header, title_page_too=layout is not None, fancy=styles is not None and styles.fancyhdr),
         "fonts": (fonts.preamble(layout) if fonts else "") + (styles.preamble(layout) if styles else ""),
         "probe": probe,
     }
@@ -430,12 +481,14 @@ def sentence(rng: random.Random, lang: str, block: SourceBlock | None = None) ->
     return text[0].upper() + text[1:]  # 英語は文頭を大文字に（日本語は変わらない）
 
 
-def heading(rng: random.Random, lang: str, i: int, starred: bool = False) -> SourceBlock:
-    """見出し。starred なら \\section* などの番号なしにする（正解は同じ heading・同じレベル）"""
+def heading(rng: random.Random, lang: str, i: int, starred: bool = False, toc: bool = False) -> SourceBlock:
+    """見出し。starred なら \\section* などの番号なしにする（正解は同じ heading・同じレベル）。
+    toc（目次がある）なら、目次に出す題名を [] で別に渡す（{} の中の目印が目次にも出て、同じ名前の目印が2つになるため）"""
     level = rng.choice([1, 2, 3])
     command = HEADING_COMMANDS[level - 1] + ("*" if starred else "")
     title = rng.choice(WORDS[lang]["headings"])
-    return SourceBlock(i, "heading", level, rf"\{command}{{{mark(f'b{i}s')}{title}{mark(f'b{i}e')}}}")
+    short = f"[{title}]" if toc and not starred else ""
+    return SourceBlock(i, "heading", level, rf"\{command}{short}{{{mark(f'b{i}s')}{title}{mark(f'b{i}e')}}}")
 
 
 def paragraph(rng: random.Random, lang: str, i: int, decorate: bool = True, links: bool = False) -> SourceBlock:
@@ -475,6 +528,31 @@ def list_block(rng: random.Random, lang: str, i: int, decorate: bool = True, sty
     lines = [rf"\begin{{{env}}}{options}", *(rf"  \item {item}" for item in items), rf"\end{{{env}}}"]
     block.tex = "\n".join(lines)
     return block
+
+
+def run_in_paragraph(rng: random.Random, lang: str, i: int, decorate: bool = True, links: bool = False) -> SourceBlock:
+    """\\paragraph{見出し語} から始まる段落。\\paragraph は後ろの文と同じ行に組まれるので、正解は合わせて1つの paragraph。
+    見出し語は段落の頭の太字（装飾 bold）。目印は見出し語の前（\\paragraph の {} の中）から"""
+    block = paragraph(rng, lang, i, decorate, links)
+    title = rng.choice(WORDS[lang]["headings"])
+    name = f"b{i}d{len(block.decorations)}"
+    block.decorations.append((name, "bold"))
+    body = block.tex[len(mark(f"b{i}s")):]  # paragraph() が付けた始まりの目印を、見出し語の前に移す
+    block.tex = rf"\paragraph[{title}]{{{mark(f'b{i}s')}{mark(name + 's')}{title}{mark(name + 'e')}}}" + body
+    return block
+
+
+def toc_block(i: int) -> SourceBlock:
+    """目次（\\tableofcontents）。正解は other。始まりの目印は目次の見出し（\\contentsname）の中、終わりの目印は目次の下の別の行に置く。
+    始まりの目印を目次の上の行に置くと、目次を新しいページから始めるクラス（jlreq の2段組）で、目印だけのページができた"""
+    tex = "\n".join([
+        rf"\let\evalcontentsname\contentsname\renewcommand{{\contentsname}}{{{mark(f'b{i}s')}\evalcontentsname}}",
+        r"\tableofcontents",
+        f"\\par{mark(f'b{i}e')}",
+    ])
+    # 始まりの目印は見出しと同じ行にあるので、範囲は普通のブロックと同じく上下に少し広げる（own_line_marks にしない）。
+    # 広げないと、目印と見出しの文字のベースラインの小さなずれで、見出しが正解から漏れた
+    return SourceBlock(i, "other", None, tex)
 
 
 def quote_blocks(rng: random.Random, lang: str, i: int, decorate: bool = True, links: bool = False) -> list[SourceBlock]:
@@ -531,19 +609,31 @@ def wrap_column_width(two_column: bool, size: str) -> float:
 
 
 def table_blocks(
-    rng: random.Random, lang: str, i: int, two_column: bool = False, size: str = "10pt", measure: bool = False
+    rng: random.Random,
+    lang: str,
+    i: int,
+    two_column: bool = False,
+    size: str = "10pt",
+    measure: bool = False,
+    tabularx: bool = False,
+    narrow_cap: bool = False,
 ) -> list[SourceBlock]:
     """表（番号 i）とキャプション（番号 i+1）。列の揃え・罫線の種類をランダムに変え、正解の cells・揃え・罫線・列幅も持つ。
     ときどき1列を幅指定（p{幅}）にして、セルの中で折り返させる。2段組では、ときどき段をまたぐ表（table*）にする。
-    measure なら、折り返す列の幅を行の幅に対する割合で決め、正解の列幅はコンパイルしたPDFで測る（measured_wrap_col）"""
+    measure なら、折り返す列の幅を行の幅に対する割合で決め、正解の列幅はコンパイルしたPDFで測る（measured_wrap_col）。
+    tabularx なら、行の幅いっぱいの tabularx にして、折り返す列（必ず1つ）を X にする。正解の列幅は持たない（許可リストの決まり）。
+    narrow_cap なら（measure・tabularx でも）、2段組の段の中の折り返す列のある表を MAX_NARROW_WRAP_COLS 列までにする"""
     wide = two_column and rng.random() < 0.4
     cols = rng.randint(2, 4)
     n_body = rng.randint(2, 4)
     style = rng.choice(TABLE_RULE_STYLES)
     aligns = [rng.choice("lcr") for _ in range(cols)]
     wrap_col = rng.randrange(cols) if rng.random() < 0.3 else None
+    if tabularx and wrap_col is None:
+        wrap_col = rng.randrange(cols)  # X の列が無いと tabularx にする意味が無い
+    measure = measure and not tabularx
     narrow = two_column and not wide  # 2段組の段の中に置く表
-    if measure and narrow and wrap_col is not None and cols > MAX_NARROW_WRAP_COLS:
+    if (measure or tabularx or narrow_cap) and narrow and wrap_col is not None and cols > MAX_NARROW_WRAP_COLS:
         # 狭い段に、折り返す列と数値の列を4つ並べると段からはみ出す（B5・10pt・余白15mm の2段組で、右の段に重なった）
         cols = MAX_NARROW_WRAP_COLS
         aligns = aligns[:cols]
@@ -562,7 +652,8 @@ def table_blocks(
         aligns[wrap_col] = "l"  # 折り返す列は左寄せ（エディタの p{} 列と同じ）
 
     wrap_width = rf"{WRAP_WIDTH_RATIO[narrow]}\linewidth" if measure else f"{wrap_cm}cm"
-    specs = [rf">{{\raggedright\arraybackslash}}p{{{wrap_width}}}" if c == wrap_col else a for c, a in enumerate(aligns)]
+    wrap_spec = r">{\raggedright\arraybackslash}X" if tabularx else rf">{{\raggedright\arraybackslash}}p{{{wrap_width}}}"
+    specs = [wrap_spec if c == wrap_col else a for c, a in enumerate(aligns)]
     # 測るときは、折り返す列の見出しのセルの左端と右端に目印を置く（\hfill でセルの右端まで押す）
     header_tex = [
         rf"{mark(f'cw{i}s')}{word}\hfill{mark(f'cw{i}e')}" if measure and c == wrap_col else word for c, word in enumerate(header)
@@ -589,7 +680,7 @@ def table_blocks(
     # 列幅は、折り返す列だけページの幅で割った値を入れ、ほかは None（IR の決まり）
     # 測るときは、折り返す列の値もいったん None にして、コンパイルしたPDFで測って入れる
     col_widths = None
-    if wrap_col is not None:
+    if wrap_col is not None and not tabularx:
         col_widths = [wrap_column_width(narrow, size) if c == wrap_col and not measure else None for c in range(cols)]
 
     env = "table*" if wide else "table"
@@ -599,9 +690,9 @@ def table_blocks(
         f"  {caption_tex(rng, lang, i + 1)}",
         # 目印は表の上と下の別の行に置く。表と同じ行に置くと、目印が表の縦の真ん中の高さに記録されてしまう
         f"  {mark(f'b{i}s')}\\par",
-        rf"  \begin{{tabular}}{{{spec}}}",
+        rf"  \begin{{tabularx}}{{\linewidth}}{{{spec}}}" if tabularx else rf"  \begin{{tabular}}{{{spec}}}",
         *(f"    {line}" for line in lines),
-        r"  \end{tabular}",
+        r"  \end{tabularx}" if tabularx else r"  \end{tabular}",
         f"  \\par{mark(f'b{i}e')}",
         rf"\end{{{env}}}",
     ])
@@ -671,11 +762,16 @@ def math_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
     return SourceBlock(i, "math", None, tex, tex_value=" \\\\\n".join(lines))
 
 
-def code_block(rng: random.Random, lang: str, i: int) -> SourceBlock:
+def code_block(rng: random.Random, lang: str, i: int, style: str = "plain") -> SourceBlock:
     """プログラムのコード（字下げあり）。中身はTeXとして解釈されないので、目印はコードの上と下の別の行に置く。
-    正解の文字はPDFからではなくソースから取る（行頭の空白＝字下げを正しく持つため）"""
+    正解の文字はPDFからではなくソースから取る（行頭の空白＝字下げを正しく持つため。行番号も入れない）。
+    style は CODE_STYLES のどれか"""
     lines = rng.choice(CODE_SNIPPETS)
-    if rng.random() < 0.5:
+    if style == "fancyvrb":
+        begin, end = rf"\begin{{Verbatim}}{rng.choice(FANCYVRB_OPTIONS)}", r"\end{Verbatim}"
+    elif style == "listings":
+        begin, end = rf"\begin{{lstlisting}}{LISTINGS_STYLED}", r"\end{lstlisting}"
+    elif rng.random() < 0.5:
         begin, end = r"\begin{verbatim}", r"\end{verbatim}"
     else:
         frame = ",frame=single" if rng.random() < 0.4 else ""
@@ -710,6 +806,9 @@ def random_document(
     blocks: list[SourceBlock] = []
     if "title" in features:
         blocks += title_blocks(rng, lang, 0)
+    toc = styles is not None and styles.toc
+    if toc:
+        blocks.append(toc_block(len(blocks)))
 
     # 表・図・数式・コードは、どれかの節の最後に1つずつ置く（入れると決めたものは必ず入る）
     extras = [name for name in ("table", "figure", "math", "code") if name in features]
@@ -717,26 +816,32 @@ def random_document(
     placed = dict(zip(rng.sample(range(n_sections), len(extras)), extras))
     for section in range(n_sections):
         # 番号は「今までに置いたブロックの数」= 0, 1, 2, ...
-        blocks.append(heading(rng, lang, len(blocks), styles.heading == "starred") if styles else heading(rng, lang, len(blocks)))
+        blocks.append(heading(rng, lang, len(blocks), styles.heading == "starred", toc) if styles else heading(rng, lang, len(blocks)))
         for _ in range(rng.randint(1, 3)):
             if styles is None:
                 builder = rng.choice([paragraph, paragraph, list_block])  # 段落を出やすく
                 blocks.append(builder(rng, lang, len(blocks), decorate))
             elif styles.quote and rng.random() < QUOTE_RATE:
                 blocks += quote_blocks(rng, lang, len(blocks), decorate, styles.links)
+            elif styles.run_in and rng.random() < RUN_IN_RATE:
+                blocks.append(run_in_paragraph(rng, lang, len(blocks), decorate, styles.links))
             elif rng.random() < 2 / 3:
                 blocks.append(paragraph(rng, lang, len(blocks), decorate, styles.links))
             else:
                 blocks.append(list_block(rng, lang, len(blocks), decorate, styles.lists))
         extra = placed.get(section)
         if extra == "table":
-            blocks += table_blocks(rng, lang, len(blocks), "two_column" in features, size, measure=layout is not None)
+            tabularx = styles is not None and styles.tabularx
+            blocks += table_blocks(
+                rng, lang, len(blocks), "two_column" in features, size,
+                measure=layout is not None, tabularx=tabularx, narrow_cap=styles is not None,
+            )
         elif extra == "figure":
             blocks += figure_blocks(rng, lang, len(blocks), "two_column" in features)
         elif extra == "math":
             blocks.append(math_block(rng, lang, len(blocks)))
         elif extra == "code":
-            blocks.append(code_block(rng, lang, len(blocks)))
+            blocks.append(code_block(rng, lang, len(blocks), styles.code if styles else "plain"))
 
     head = preamble(
         size,

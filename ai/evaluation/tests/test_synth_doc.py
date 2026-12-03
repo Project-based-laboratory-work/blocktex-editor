@@ -3,8 +3,9 @@ import random
 import pytest
 
 from evaluation.synth_doc import (
-    ENGLISH_ONLY, FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, Layout, Styles, figure_blocks, list_block, preamble, quote_blocks,
-    random_document, random_fonts, random_layout, random_styles, table_blocks, title_blocks,
+    ENGLISH_ONLY, FEATURES, HEADING_COMMANDS, TEXT_FONTS, Fonts, Layout, Styles, code_block, figure_blocks, heading, list_block,
+    preamble, quote_blocks, random_document, random_fonts, random_layout, random_styles, run_in_paragraph, table_blocks,
+    title_blocks, toc_block,
 )
 
 
@@ -204,3 +205,44 @@ def test_styles_change_headings_and_lists():
     tex, blocks = random_document(random.Random(0), "en", {"styles"}, None, None, Styles(heading="starred", lists="enumerate"))
     assert all("*{" in b.tex for b in blocks if b.label == "heading")
     assert r"\begin{itemize}" not in tex and r"\begin{enumerate}" in tex
+
+
+def test_tabularx_table():
+    table, _ = table_blocks(random.Random(4), "en", 2, tabularx=True)
+    assert r"\begin{tabularx}{\linewidth}" in table.tex and r"\end{tabularx}" in table.tex and "X" in table.tex
+    assert table.col_widths is None and table.measured_wrap_col is None  # X の列は列幅を持たない
+    assert "l" in table.aligns
+
+
+def test_code_styles_keep_source_lines():
+    for style, env in (("fancyvrb", "Verbatim"), ("listings", "lstlisting")):
+        block = code_block(random.Random(1), "en", 3, style)
+        assert rf"\begin{{{env}}}" in block.tex and block.label == "code"
+        assert block.text.splitlines() == [line for line in block.tex.splitlines()[2:-2]]  # 行番号は入れない（ソースの行のまま）
+
+
+def test_run_in_paragraph_starts_with_bold_term():
+    block = run_in_paragraph(random.Random(5), "ja", 6)
+    assert block.label == "paragraph" and block.tex.startswith(r"\paragraph[")
+    assert block.tex.index(r"\mk{b6s}") < block.tex.index(r"\mk{b6d0s}") and block.tex.count(r"\mk{b6s}") == 1
+    assert block.decorations[0] == ("b6d0", "bold")
+
+
+def test_toc_keeps_marks_out_of_the_contents():
+    toc = toc_block(3).tex
+    assert toc_block(3).label == "other" and r"\tableofcontents" in toc
+    assert toc.index(r"\mk{b3s}") < toc.index(r"\tableofcontents") and r"\renewcommand{\contentsname}{\mk{b3s}" in toc  # 見出しの中から
+    with_toc = heading(random.Random(0), "en", 4, toc=True).tex
+    assert with_toc.startswith("\\") and "][" not in with_toc and with_toc.count("[") == 1  # \section[題名]{目印付きの題名}
+    assert "[" not in heading(random.Random(0), "en", 4, starred=True, toc=True).tex  # \section* は目次に出ない
+
+
+def test_fancyhdr_page_style():
+    head = preamble(page_number=True, header="Doc", styles=Styles(fancyhdr=True))
+    assert r"\usepackage{fancyhdr}" in head and r"\fancyfoot[C]{\mk{pn\thepage s}" in head and r"\fancyhead[R]{\mk{hd\thepage s}Doc" in head
+    assert r"\let\ps@plain\ps@evalpage" in head  # タイトルのページも同じ書式
+    assert "fancyhdr" not in preamble(styles=Styles(fancyhdr=True))  # ページ番号もヘッダーも無ければ使わない
+
+
+def test_titlesec_defines_paragraph():
+    assert r"\titleformat{\paragraph}[runin]" in preamble(styles=Styles(heading="titlesec"))
