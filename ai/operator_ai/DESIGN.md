@@ -191,7 +191,7 @@ element = table_element(crop, model, bbox=block.bbox, reader=reader)  # -> Eleme
 - `reader`：EasyOCR の Reader（セルの中身を読む）。オペレータが最初に1回だけ作って渡す
 - 返ってきた `Element` をそのまま IR に書く（`bbox` は渡したもの）
 
-ikumi に確かめたいこと：`table_element` を外から呼んでよいか（今は `predict.py` の中の関数）。
+ikumi に確かめたいこと：`table_element` を外から呼んでよいか（今は `predict.py` の中の関数）。→ よい。下の「表・数式のモデルの呼び方」の `read_table` で包んだ（ikumi、2026-12-03）
 
 ## 数式のモデル（ikumi の math_ocr）
 
@@ -205,6 +205,24 @@ latex = read_math(crop)  # -> str | None
 - 返すもの：LaTeX の文字列（`$` は含めない）。読めなかったら `None`
 - モデルは最初に1回だけ読み込む。**重みを ikumi からもらう**
 - 文中の数式（文字のブロックの中の数式、IR の `Run.tex`）はこの設計では扱わない
+
+## 表・数式のモデルの呼び方（ikumi、[table_math.py](table_math.py)、2026-12-03）
+
+上の2つは、`operator_ai.table_math` の `read_table`・`read_math` として `Models` にそのまま渡せる。
+
+```python
+from operator_ai.assemble import Models, build_ir
+from operator_ai.table_math import read_math, read_table
+doc = build_ir(plan, Models(read_text=..., read_table=read_table, read_math=read_math))
+```
+
+- 中身は image_ai と同じ（表AI＋EasyOCR、数式AI。複数行の数式は1行ずつに切って `\\` でつなぎ、align* の `&` を付ける）
+- 重みは最初に呼んだときに1回だけ読み込む（`image_table/checkpoints/split/best.pt`・`math_ocr/checkpoints/v4_im2latex/`）。
+  git には入れていないので、リリース [image-table-split](https://github.com/Project-based-laboratory-work/blocktex-editor/releases/tag/image-table-split)・[math-ocr-v4](https://github.com/Project-based-laboratory-work/blocktex-editor/releases/tag/math-ocr-v4) から取ってきてその場所に置く。表は EasyOCR も要る
+- 切り抜きは灰色にし、ダークモードなら白黒を反転してから読む。数式だけ白い余白（4画素）を足す（表は足すと行・列の数を外す）
+- evaluation/data/synth_all（40文書）の正解の表・数式の bbox で Plan を作り、`build_ir` で読んだ結果（23ページ、CPU で約1.1秒/ページ）：
+  表の形 1.000・セルの文字 0.874・揃え 0.939・罫線 1.000、数式のトークン誤り率 0.034。ページを白黒反転（ダークモード）しても同じ。
+  bbox はレイアウト解析ではなく正解なので、オペレータ全体の点数ではない（表・数式のモデルだけの点数）
 
 ## 図
 
