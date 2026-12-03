@@ -132,3 +132,11 @@ def test_fix_authors_turns_dates_without_digits_and_names_read_as_math_into_auth
               Block("math", (100, 900, 300, 920), [Line((100, 900, 300, 920), "Taro Yamada")])]
     fix_authors(blocks, 1000)
     assert [b.label for b in blocks] == ["author", "date", "author", "math"]
+
+
+def test_margin_others_keeps_long_body_lines_at_the_top_of_a_page_without_margins():
+    height, width = 1000, 1000
+    top_line = Block("paragraph", (40, 20, 960, 40), [Line((40, 20, 960, 40), "ページの上端から始まる本文の1行")])
+    number = Block("math", (480, 960, 520, 980), [Line((480, 960, 520, 980), "12")])
+    margin_others([top_line, number], height, width)
+    assert (top_line.label, number.label) == ("paragraph", "other")

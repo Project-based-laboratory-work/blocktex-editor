@@ -51,6 +51,7 @@ CROP_PAD = 4  # 表・数式を切り抜くときの余白（画素）
 COLUMN_GUTTER = 0.02  # 段の境目（ページの真ん中）からこの割合までは、はみ出しても片方の段とみなす
 TWO_COLUMN_MIN = 2  # 左右それぞれの段にこの数以上のブロックがあれば2段組とみなす
 TOP_BAND, BOTTOM_BAND = 0.125, 0.90  # 中心がこれより上・下にある、本文より大きくない1行のブロックは other
+MARGIN_MAX_WIDTH = 0.5  # 帯の中でも、ページの幅のこの割合より長い行は本文（余白の無い切り抜きでは、本文がページの上端から始まる）
 MARGIN_LINE_HEIGHT = 1.3  # 帯の中でも、本文の行の高さのこの倍より高い（大きな文字の）ブロックは other にしない
 KEEP_LABELS = {"table", "figure"}  # 帯の中でも other にしないラベル
 MERGE_GAP = 0.8  # ブロックに入らなかった行どうしは、行の高さのこの倍までの縦のすき間ならつなぐ
@@ -299,14 +300,16 @@ def margin_marks(gray: np.ndarray, blocks: list[Block]) -> list[Block]:
     return out
 
 
-def margin_others(blocks: list[Block], height: float) -> None:
-    """上端・下端の帯にある、本文より大きくない1行だけのブロックを other にする（ヘッダー・ページ番号）"""
+def margin_others(blocks: list[Block], height: float, width: float | None = None) -> None:
+    """上端・下端の帯にある、本文より大きくない短い1行だけのブロックを other にする（ヘッダー・ページ番号）"""
     rows = [row for b in blocks for row in rows_of(b.lines)]
     heights = [max(l.box[3] for l in row) - min(l.box[1] for l in row) for row in rows]
     body = float(np.median(heights)) if heights else None
     for b in blocks:
         cy = (b.box[1] + b.box[3]) / 2
         if b.label in KEEP_LABELS or not (cy < TOP_BAND * height or cy > BOTTOM_BAND * height):
+            continue
+        if width and b.lines and union_box(b.lines)[2] - union_box(b.lines)[0] > MARGIN_MAX_WIDTH * width:
             continue
         # 大きさは文字の行の高さで比べる（座標AIの四角は文字より高めに出ることがある）。行が無ければ四角の高さ
         size = max(l.box[3] for l in b.lines) - min(l.box[1] for l in b.lines) if b.lines else b.box[3] - b.box[1]
@@ -479,7 +482,7 @@ def predict(image_path: str, layout_checkpoint: str = LAYOUT_CHECKPOINT, table_c
     blocks = split_headings(split_paragraphs(blocks + orphan_blocks(orphans, image.height)))
     fix_authors(blocks, image.height)
     fit_boxes(blocks)
-    margin_others(blocks, image.height)
+    margin_others(blocks, image.height, image.width)
     if ocr:
         blocks += margin_marks(np.asarray(image), blocks)
     body_stroke = page_body_stroke(blocks, image)
