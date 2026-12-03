@@ -1,7 +1,7 @@
 # text_model — 文字のモデル（学習しない）
 
 ② オペレータから text・code のブロックを受け取り、**ラベル・見出しレベル・太字**を付けて返す。
-中で太字のモデル（[bold_detector](../operator_ai/bold_detector/README.md)）を呼ぶ。コードのブロックは行頭の空白（字下げ）を戻す。
+中で太字のモデル（[bold_detector](../bold_detector/README.md)）を呼ぶ。コードのブロックは行頭の空白（字下げ）を戻す。
 OCR はしない（文字は ① オペレータが選んだ OCR で読んである）。
 
 渡すもの・返すものは operator_ai の DESIGN.md「文字のモデル」（natsuko・chihiro が合意）に合わせている。
@@ -9,7 +9,7 @@ OCR はしない（文字は ① オペレータが選んだ OCR で読んであ
 ## 使い方
 
 ```python
-from text_model import read_text
+from operator_ai.text_model import read_text
 
 results = read_text(image_path, blocks)  # blocks: ページの text・code のブロック全部（読み順）
 results[0].label   # title / author / date / heading / paragraph / caption / code、文字が無ければ None
@@ -19,7 +19,7 @@ results[0].lines   # 整えた後の行。渡した行と同じ数・同じ順
 ```
 
 - `blocks` の各要素は `bbox`（0〜1）・`lines`（`text` と `bbox` を持つ OCR の行）・`code` を持つもの。
-  operator_ai/pipeline.py の `TextBlock` をそのまま渡せる。単体で試すときは `text_model.TextBlock`・`text_model.Line` を使う。
+  operator_ai/pipeline.py の `TextBlock` をそのまま渡せる。単体で試すときは `operator_ai.text_model.TextBlock`・`operator_ai.text_model.Line` を使う。
 - 返り値は `blocks` と同じ数・同じ順。返す型は pipeline.py の `TextResult` と同じ項目を持つ。
 
 ## 中でやること
@@ -87,7 +87,7 @@ results[0].lines   # 整えた後の行。渡した行と同じ数・同じ順
 
 ```bash
 cd ai
-.venv/bin/python -m pytest text_model -q
+.venv/bin/python -m pytest operator_ai/text_model -q
 ```
 
 `tests/test_text_model.py`：`cv2.putText` で描いたページで、太字の見出し・番号付きの見出し・大きい見出し・キャプション・本文・コードを見分けること、
