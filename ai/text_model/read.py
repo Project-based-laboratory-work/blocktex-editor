@@ -18,9 +18,9 @@ import numpy as np
 
 from bold_detector import judge
 from bold_detector.body import select_body
-from bold_detector.stroke import load_gray
+from bold_detector.stroke import load_gray, measure
 from text_model.code import restore_indent
-from text_model.label import label_block, page_line_height
+from text_model.label import label_block, median, title_labels
 
 Bbox = tuple[float, float, float, float]
 
@@ -71,26 +71,50 @@ def line_boxes(block: TextBlockLike) -> list[Bbox]:
 def read_text(image: str | Path | np.ndarray, blocks: Sequence[TextBlockLike]) -> list[TextResult]:
     """image は画像のパスか、グレースケールの配列。返り値は blocks と同じ数・同じ順"""
     texts = [i for i, b in enumerate(blocks) if not b.code]
+    gray = None
+    if texts:
+        gray = image if isinstance(image, np.ndarray) else load_gray(str(image))
 
     # 1. 本文の箱を、ラベルを使わずに仮に選ぶ（コードのブロックは入れない）
     body = [texts[k] for k in select_body([line_boxes(blocks[i]) for i in texts])]
 
     # 2. 太字のモデル。本文が選べなければ呼ばない（bold は全部 None）
     bold: dict[int, Any] = {}
-    if body and texts:
-        gray = image if isinstance(image, np.ndarray) else load_gray(str(image))
+    if body:
         boxes = judge(gray, [tuple(blocks[i].bbox) for i in texts], [tuple(blocks[i].bbox) for i in body])
         bold = dict(zip(texts, boxes))
 
-    # 3. ラベルと見出しレベル。文字の大きさは本文の箱の行の高さと比べる
-    body_height = page_line_height([line_boxes(blocks[i]) for i in body] or [line_boxes(blocks[i]) for i in texts])
+    # 3. 文字の大きさを画像から測る（行ごとの上端からベースラインまで）。本文の大きさは本文の箱の行の中央値
+    sizes = {i: line_sizes(gray, blocks[i]) for i in texts}
+    body_height = median([s for i in (body or texts) for s in sizes[i]])
 
+    # 4. ページの上の題名・著者・日付
+    title = title_labels([tuple(blocks[i].bbox) for i in texts],
+                         ["\n".join(line.text for line in blocks[i].lines) for i in texts],
+                         [median(sizes[i]) for i in texts], body_height)  # fmt: skip
+    title = {texts[k]: label for k, label in title.items()}
+
+    # 5. ラベルと見出しレベル
     results = []
     for i, block in enumerate(blocks):
         lines = [line.text for line in block.lines]
         if block.code:
             results.append(TextResult(restore_indent(lines, line_boxes(block)), "code"))
-            continue
-        label, level = label_block(lines, line_boxes(block), body_height, bold.get(i))
-        results.append(TextResult(lines, label, level, bold.get(i)))
+        elif i in title:
+            results.append(TextResult(lines, title[i], None, bold.get(i)))
+        else:
+            label, level = label_block(lines, median(sizes[i]), body_height, bold.get(i))
+            results.append(TextResult(lines, label, level, bold.get(i)))
     return results
+
+
+def line_sizes(gray: np.ndarray, block: TextBlockLike) -> list[float]:
+    """OCR の行ごとの文字の大きさ（画素。上端からベースラインまで）。測れない行は入れない"""
+    h, w = gray.shape[:2]
+    sizes = []
+    for line in block.lines:
+        x0, y0, x1, y1 = line.bbox
+        s = measure(gray, (x0 * w, y0 * h, x1 * w, y1 * h))
+        if s is not None and s.height:
+            sizes.append(s.height)
+    return sizes

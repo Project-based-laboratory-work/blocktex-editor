@@ -86,11 +86,11 @@ def test_without_enough_body_bold_is_none():
 
 
 def test_label_block_rules():
-    box = [(0.0, 0.0, 0.5, 0.02)]
-    assert label_block(["Table 2 Scores"], box, 0.02) == ("caption", None)
-    assert label_block(["1 はじめに"], box, 0.02) == ("heading", 1)
-    assert label_block(["1. これは番号付きの文です。"], box, 0.02) == ("paragraph", None)  # 文の終わり方
-    assert label_block(["   "], box, 0.02) == (None, None)
+    box = 20.0  # 文字の大きさ（本文と同じ）
+    assert label_block(["Table 2 Scores"], box, 20.0) == ("caption", None)
+    assert label_block(["1 はじめに"], box, 20.0) == ("heading", 1)
+    assert label_block(["1. これは番号付きの文です。"], box, 20.0) == ("paragraph", None)  # 文の終わり方
+    assert label_block(["   "], box, 20.0) == (None, None)
 
 
 def test_restore_indent_from_box_positions():
@@ -101,8 +101,35 @@ def test_restore_indent_from_box_positions():
 
 
 def test_bold_alone_makes_a_heading_only_when_it_looks_like_one():
-    from text_model.label import looks_like_bold_heading
+    from text_model.label import looks_like_heading
 
-    assert looks_like_bold_heading("Overview") and looks_like_bold_heading("目次")
+    assert looks_like_heading("Overview") and looks_like_heading("目次")
     for text in ("JSONとして述べる。", "y = np.zeros(10)", "2", "3今後の課題\nその結果、", "、本研究では、"):
-        assert not looks_like_bold_heading(text), text
+        assert not looks_like_heading(text), text
+
+
+def test_capital_heading_is_large_by_baseline_height():
+    # 大文字だけの見出しは OCR の箱だと本文（g・y の下に出る部分を含む）と同じくらいの高さになるが、
+    # 上端からベースラインまでで測れば本文より大きい
+    p = Page()
+    p.block([(50, "CHAPTER II")], scale=0.95)
+    for k in range(3):
+        y = 100 + 80 * k
+        p.block([(y, "the body text has a few words"), (y + 32, "and a second line of plain text")])
+    assert read_text(p.img, p.blocks)[0].label == "heading"
+
+
+def test_title_author_date_at_top_center():
+    from text_model.label import title_labels
+
+    def centered(y, w=0.4, h=0.03):
+        return (0.5 - w / 2, y, 0.5 + w / 2, y + h)
+
+    boxes = [centered(0.05, h=0.05), centered(0.12), centered(0.17), (0.1, 0.25, 0.9, 0.3)]
+    texts = ["Transformerを用いた検討", "山田太郎", "2026年12月3日", "本文です。本文です。"]
+    heights = [40.0, 20.0, 20.0, 20.0]
+    assert title_labels(boxes, texts, heights, 20.0) == {0: "title", 1: "author", 2: "date"}
+    # 中央に置かれた大きい 1 行の下が本文なら、題名にしない（章の見出し CHAPTER II など）
+    assert title_labels([boxes[0], boxes[3]], ["CHAPTER II", texts[3]], [40.0, 20.0], 20.0) == {}
+    # 本文と同じ大きさなら題名にしない
+    assert title_labels(boxes, texts, [20.0, 20.0, 20.0, 20.0], 20.0) == {}
