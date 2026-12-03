@@ -159,3 +159,25 @@ def test_dark_page_is_inverted_before_finding_rules():
     image[100:400, 100] = 230
     image[100:400, 499] = 230
     assert [r.kind for r in regions(image)] == ["figure"]
+
+
+def test_fraction_bar_with_terms_beside_is_not_a_rule_but_table_rule_is():
+    image = np.full((H, W, 3), 255, np.uint8)
+    image[300:302, 300:420] = 0  # 分数の線
+    image[293:297, 280:292] = 0  # 左の「=」（上の線）
+    image[305:309, 280:292] = 0  # 「=」（下の線）
+    image[296:306, 432:436] = 0  # 右の「+」の縦棒（線と同じ高さ）
+    image[500:502, 100:700] = 0  # 表の罫線（端の先は空白）
+    ink = layout.ink_mask(image)
+    bars = [s for s in layout.find_segments(ink, 20.0) if s.horizontal]
+    inline = {s.y0 // 100: layout.is_inline_bar(s, ink, 20.0) for s in bars}
+    assert inline == {3: True, 5: False}
+
+
+def test_grid_rule_ending_at_vertical_rule_is_not_a_fraction_bar():
+    image = np.full((H, W, 3), 255, np.uint8)
+    image[200:202, 100:700] = 0
+    image[100:400, 700:702] = 0  # 右端の縦の罫線にくっついている
+    ink = layout.ink_mask(image)
+    top = [s for s in layout.find_segments(ink, 20.0) if s.horizontal][0]
+    assert not layout.is_inline_bar(top, ink, 20.0)

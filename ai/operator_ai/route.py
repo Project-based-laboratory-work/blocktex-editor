@@ -30,10 +30,22 @@ from operator_ai.pipeline import Block, Line
 
 JAPANESE = re.compile(r"[぀-ヿ一-鿿]")
 # コードらしい書き方（image_dataset のコードは C・Python・アセンブリ・シェル）
-CODE_PATTERN = re.compile(
+# 記号の書き方はそれだけでコードらしい。単語（if・for・print など）はふつうの英文にも出てくるので、
+# 短い行（CODE_MAX_WORDS 語以下）か、すぐ後にかっこが続くとき（「if (」「print(」）だけ数える
+CODE_SYMBOLS = re.compile(r"(\bnp\.|\bself\.|%r|\$ ?\.?/|[;{}]|==|!=|\+=|->|^\w+:$)")
+CODE_WORDS = re.compile(
     r"(\breturn\b|\bif\b|\bfor\b|\bwhile\b|\bclass\b|\bdef\b|\bint\b|\bchar\b|\bvoid\b|\bimport\b|\bprint|\bmain\b"
-    r"|\bself\b|\bnp\.|\bmov|\bpush|\bpop|\badd[ql]?\b|\bcmp|\bjmp\b|%r|\$ ?\.?/|\bgcc\b|[;{}]|==|!=|\+=|->|^\w+:$)"
+    r"|\bself\b|\bmov|\bpush|\bpop|\badd[ql]?\b|\bcmp|\bjmp\b|\bgcc\b)"
 )
+CODE_CALL = re.compile(r"\b(if|for|while|print|printf|return|def|main)\s*\(")
+CODE_MAX_WORDS = 6
+
+
+def is_code_line(line: str) -> bool:
+    """コードらしい1行か"""
+    if CODE_SYMBOLS.search(line) or CODE_CALL.search(line):
+        return True
+    return bool(CODE_WORDS.search(line)) and len(line.split()) <= CODE_MAX_WORDS
 CAPTION = re.compile(r"^\s*(表|図|Table|Fig\.?|Figure)\s*\d")
 NUMBER = re.compile(r"^[\d\s.,%+\-()]*$")
 NUMBER_TOKEN = re.compile(r"(?<![\w.])[-+]?\d+(\.\d+)?%?(?![\w.])")
@@ -79,6 +91,9 @@ HEADER_ONLY_TABLE_LINES = 3.0  # 罫線から見つけた表を墨の行まで�
 UNREAD_MATH_MIN_LINES = 0.6
 # 同じく幅の最小（行の高さの何倍か）。ページ番号（1〜3桁）を拾わないように
 UNREAD_MATH_MIN_WIDTH = 3.0
+# ページのいちばん上・下にある、読まれなかったかたまりを数式にしない幅の最大（行の高さの何倍か）。ページ番号・柱を除く
+PAGE_NUMBER_MAX_WIDTH = 6.5  # 墨の幅で5行分。かたまりは横に1.5行分太らせて測るので、その分を足す
+PAGE_MARGIN_BAND = 0.12  # ページの上・下の端からこの割合の帯の中だけ見る
 
 
 def features(block: Block) -> dict:
@@ -91,7 +106,7 @@ def features(block: Block) -> dict:
         "japanese": len(JAPANESE.findall(text)) / n,
         "symbols": sum(c.isascii() and not c.isalnum() for c in text) / n,
         "confidence": statistics.mean(confs) if confs else None,
-        "code_lines": sum(bool(CODE_PATTERN.search(ln)) for ln in lines) / max(1, len(lines)),
+        "code_lines": sum(is_code_line(ln) for ln in lines) / max(1, len(lines)),
     }
 
 
@@ -255,6 +270,10 @@ def find_unread_math(blocks: list[Block], image) -> list[Block]:
         if x0 <= 0.005 or y0 <= 0.005 or x1 >= 0.995 or y1 >= 0.995:
             continue  # 画面の端（ビューアの縁など）
         candidate = Block(bbox=(round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)), kind="text", route="math", lines=[])
+        outermost = (all(b.bbox[1] < y0 for b in blocks) and y0 > 1 - PAGE_MARGIN_BAND) or \
+                    (all(b.bbox[3] > y1 for b in blocks) and y1 < PAGE_MARGIN_BAND)
+        if outermost and w < PAGE_NUMBER_MAX_WIDTH * line:
+            continue  # ページのいちばん上・下の、幅の狭いかたまり（ページ番号「- 9 -」・柱など）
         if is_display(candidate, blocks):
             found.append(candidate)
     return reading_order(blocks, found) if found else blocks

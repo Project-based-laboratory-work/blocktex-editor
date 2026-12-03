@@ -58,6 +58,10 @@ MIN_INK_BETWEEN = 0.01
 INK_CONTRAST = 12
 # ページ全体を囲む枠（ビューアのページの縁）は無視する。ページの面積に対する割合
 MAX_REGION_AREA = 0.6
+# 分数の線と表の罫線を見分ける：横線の端から、このすき間（px）より先、行の高さのこの倍までに、同じ高さの墨があれば分数の線
+INLINE_BAR_MIN_GAP = 4
+INLINE_BAR_REACH = 1.5
+INLINE_BAR_MAX_LENGTH = 0.25  # 分数の線とみなす横線の長さの最大（ページの幅に対する割合）
 
 
 @dataclass
@@ -113,6 +117,20 @@ def find_segments(ink: np.ndarray, line_height: float = 0.0) -> list[Segment]:
             if (h if horizontal else w) <= max_thick:
                 segments.append(Segment(int(x), int(y), int(x + w), int(y + h)))
     return segments
+
+
+def is_inline_bar(seg: Segment, ink: np.ndarray, line_height: float) -> bool:
+    """横線が、数式の分数の線（・根号の上の線）か。分数の線は、同じ高さのすぐ左右に「=」やほかの項の墨がある。
+    表の罫線は、端の先が空白か縦の罫線（端にくっついている）なので、すき間をあけて墨が続くかで見分ける"""
+    height, width = ink.shape
+    if not seg.horizontal or line_height <= 0 or seg.x1 - seg.x0 > INLINE_BAR_MAX_LENGTH * width:
+        return False  # 長い線（図・表・コードの枠）は分数の線にしない
+    y0, y1 = max(0, seg.y0 - 1), min(height, seg.y1 + 1)
+    gap = max(INLINE_BAR_MIN_GAP, int(seg.y1 - seg.y0) + 2)
+    reach = int(INLINE_BAR_REACH * line_height)
+    left = ink[y0:y1, max(0, seg.x0 - reach):max(0, seg.x0 - gap)]
+    right = ink[y0:y1, min(width, seg.x1 + gap):min(width, seg.x1 + reach)]
+    return bool(left.any() or right.any())
 
 
 def _near(a: float, b: float, tol: float) -> bool:
@@ -256,7 +274,8 @@ def analyze(image: np.ndarray, paragraphs: Page, lines: Page) -> list[Block]:
     line_boxes = [_px(ln.bbox, width, height) for ln in all_lines]
     line_height = statistics.median(b[3] - b[1] for b in line_boxes) if line_boxes else 0.0
     ink = ink_mask(image)
-    regions = find_regions(find_segments(ink, line_height), line_boxes, ink)
+    segments = [sg for sg in find_segments(ink, line_height) if not is_inline_bar(sg, ink, line_height)]
+    regions = find_regions(segments, line_boxes, ink)
 
     # 範囲の中の行は範囲に吸い込む。残りの行は段落ごとにまとめる
     absorbed: dict[int, list[Line]] = {k: [] for k in range(len(regions))}

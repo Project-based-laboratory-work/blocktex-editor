@@ -182,3 +182,26 @@ def test_no_table_without_caption_or_columns():
     image, blocks = text_cells_table_page()
     image[240:360, 240:300] = 255  # 1列目を消すと1列だけになる
     assert [b.route for b in route.find_captioned_tables(blocks, image)] == ["text", "text", "text"]
+
+
+def test_english_prose_is_not_code_but_short_keyword_lines_are():
+    assert not route.is_code_line("If you do not have a scanner, you may print the figures for the paper")
+    assert not route.is_code_line("which IEEE will use to prepare your paper for publication. Write the")
+    assert route.is_code_line("import numpy as np")
+    assert route.is_code_line("for line in f:")
+    assert route.is_code_line("if (p != NULL) {")
+    assert route.is_code_line("printf(\"%d\\n\", x)")
+    prose = block(0.1, 0.3, 0.9, ["You must also send your final manuscript on a disk, which IEEE will use",
+                                  "to prepare your paper for publication. Write the authors' names on the",
+                                  "disk label. If you are using a Macintosh, please save your file on a PC"])
+    assert route.route_of(prose, page_with(prose)) == "text"
+
+
+def test_page_number_at_bottom_is_not_unread_math():
+    image = blank_page()
+    image[950:965, 368:432] = 0  # ページ番号「- 13 -」（いちばん下。幅は行の高さの3.2倍）
+    image[400:420, 340:460] = 0  # 段落の間の、読まれなかった数式
+    blocks = [block(0.1, 0.10, 0.9, ["本研究では、画像の文書をレイアウトとして確認した。"]),
+              block(0.1, 0.60, 0.9, ["次に、認識とモデルの画像の文書をレイアウトとして示す。"])]
+    maths = [b for b in route.find_unread_math(blocks, image) if b.route == "math"]
+    assert len(maths) == 1 and maths[0].bbox[1] < 0.5
