@@ -65,7 +65,8 @@ MARK_ZOOM = 2  # 帯の中の小さな文字（ページ番号）は、切り抜
 HEADING_MAX_CHARS = 30  # これより長い行は、番号で始まっても見出しにしない（image_rule_based の NUMBERED_HEADING_MAX_CHARS と同じ）
 NAME_TOP = 0.35  # 数式と言われた英字の名前だけの行を著者に直すのは、ページの上からこの割合まで（タイトルの下）
 NAME_PATTERN = re.compile(r"[A-Z][A-Za-z.\-]+(\s+[A-Z][A-Za-z.\-]+){1,3}")  # 「Taro Yamada」のような英字の名前
-CODE_BRACKETS = str.maketrans({"〈": "<", "〉": ">", "《": "<<", "》": ">>"})  # 日本語のかっこと読まれたコードの山かっこ
+CODE_BRACKETS = str.maketrans({"〈": "<", "〉": ">", "《": "<<", "》": ">>", "‹": "<", "›": ">"})  # 日本語のかっこと読まれたコードの山かっこ
+CODE_LT = re.compile(r"く(?=\s?[A-Za-z_])")  # 「<」をひらがなの「く」と読んだもの（すぐ後に英字が続く: 「#include くiostream>」）
 CODE_COMMENT = re.compile(r"(^|\s)川(?=\s|$|[^\x00-\x7f])")  # 「//」を「川」と読んだもの（行の頭か空白の後）
 RELATIONS = {"=", "<", ">", r"\leq", r"\geq", r"\neq", r"\approx", r"\equiv", r"\sim", r"\simeq", r"\propto"}
 
@@ -383,8 +384,9 @@ def code_text(lines: list[Line]) -> str:
 
 def code_line(text: str) -> str:
     """コードの1行の、OCR が日本語の文字として読んだ記号を戻す。全角の英数字・記号は半角に（NFKC）、
-    山かっこ「〈〉」は「<>」に、行の頭か空白の後の「川」は「//」に。日本語のコメントの中身はそのまま"""
-    return CODE_COMMENT.sub(r"\1//", unicodedata.normalize("NFKC", text).translate(CODE_BRACKETS))
+    山かっこ「〈〉」と、すぐ後に英字が続く「く」は「<>」に、行の頭か空白の後の「川」は「//」に。日本語のコメントの中身はそのまま"""
+    text = CODE_LT.sub("<", unicodedata.normalize("NFKC", text).translate(CODE_BRACKETS))
+    return CODE_COMMENT.sub(r"\1//", text)
 
 
 def has_content(element: Element) -> bool:

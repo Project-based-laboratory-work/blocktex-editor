@@ -147,6 +147,8 @@ def test_code_line_turns_japanese_looking_symbols_back():
 
     assert code_line("#include 〈iostream〉") == "#include <iostream>"
     assert code_line("#include ＜vector＞") == "#include <vector>"
+    assert code_line("#include くiostream>") == "#include <iostream>"
+    assert code_line("川 キーを置く") == "// キーを置く"  # 文の「く」はそのまま
     assert code_line("川 テンプレートクラス；キーは string") == "// テンプレートクラス;キーは string"
     assert code_line("    x = 1; 川ペアを保持") == "    x = 1; //ペアを保持"
 
