@@ -16,9 +16,9 @@ from typing import Any, Protocol, Sequence
 
 import numpy as np
 
-from bold_detector import judge
-from bold_detector.body import select_body
-from bold_detector.stroke import load_gray, measure
+from operator_ai.bold_detector import judge
+from operator_ai.bold_detector.body import select_body
+from operator_ai.bold_detector.stroke import load_gray, measure
 from text_model.code import restore_indent
 from text_model.label import label_block, median, title_labels
 

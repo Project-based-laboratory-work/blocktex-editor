@@ -1,7 +1,7 @@
 # text_model — 文字のモデル（学習しない）
 
 ② オペレータから text・code のブロックを受け取り、**ラベル・見出しレベル・太字**を付けて返す。
-中で太字のモデル（[bold_detector](../bold_detector/README.md)）を呼ぶ。コードのブロックは行頭の空白（字下げ）を戻す。
+中で太字のモデル（[bold_detector](../operator_ai/bold_detector/README.md)）を呼ぶ。コードのブロックは行頭の空白（字下げ）を戻す。
 OCR はしない（文字は ① オペレータが選んだ OCR で読んである）。
 
 渡すもの・返すものは operator_ai の DESIGN.md「文字のモデル」（natsuko・chihiro が合意）に合わせている。
