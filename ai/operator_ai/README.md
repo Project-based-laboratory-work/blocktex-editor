@@ -498,6 +498,7 @@ ai/operator_ai/
   route.py       # ② オペレータの振り分け（ルール。text / code / math / table に分け、切れ端をまとめる）
   assemble.py    # ② オペレータの最後。振り分けたブロックから各モデルを呼んでラベル付きIRを書く
   DESIGN.md      # オペレータが返すもの・モデルとの受け渡し（案）
+  table_math.py  # 表のモデル・数式のモデル（ikumi）を Models に渡せる形にしたもの
   data/          # 採点表・OCRの結果・学習済みモデル（.gitignore）
   results/       # チームで共有する採点表・特徴量・分析（git に入れる）。test/ はルールができるまで見ない
   tests/
