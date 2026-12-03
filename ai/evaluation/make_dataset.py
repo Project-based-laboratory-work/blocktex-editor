@@ -91,7 +91,8 @@ def make_case(rng: random.Random, lang: str, case_dir: Path, features: set[str] 
     tex, blocks = random_document(rng, lang, features, fonts, layout, styles)
     case_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:  # .aux や .log などは、ここに出して最後に消す
-        pdf = compile_tex(tex, Path(tmp), document_files(blocks), layout.engine if layout else "uplatex")
+        passes = 2 if styles is not None and styles.toc else 1  # 目次の中身は2回目のコンパイルで出る
+        pdf = compile_tex(tex, Path(tmp), document_files(blocks), layout.engine if layout else "uplatex", passes)
         measure_column_widths(str(pdf), blocks)
         doc = build_ground_truth(str(pdf), blocks, source="input.pdf", two_column=two_column, scale=document_scale(str(pdf)))
         shutil.copy(pdf, case_dir / "input.pdf")

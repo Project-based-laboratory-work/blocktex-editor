@@ -211,3 +211,4 @@ def test_compile_commands_per_engine():
     assert "0x0010" in compile_commands("uplatex")[1]  # 目印を残す
     assert [c[0] for c in compile_commands("lualatex")] == ["lualatex"]
     assert [c[0] for c in compile_commands("pdflatex")] == ["pdflatex"]
+    assert [c[0] for c in compile_commands("uplatex", passes=2)] == ["uplatex", "uplatex", "dvipdfmx"]  # 目次のために2回

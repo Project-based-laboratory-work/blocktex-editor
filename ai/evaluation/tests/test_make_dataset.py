@@ -113,4 +113,4 @@ def test_styles_become_tags(has_tex, tmp_path):
     main(["--out", str(out), "--docs", "2", "--features", "styles", "--rate", "1"])
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     for case in manifest["cases"]:
-        assert {"heading_style", "list_style", "has_quote", "has_link"} <= set(case["tags"])
+        assert {"heading_style", "list_style", "has_quote", "has_link", "has_tabularx", "code_style", "has_run_in", "has_fancyhdr", "has_toc"} <= set(case["tags"])

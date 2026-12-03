@@ -226,23 +226,22 @@ COMPILE_COMMANDS = [
 DVI_ENGINES = {"uplatex", "platex"}
 
 
-def compile_commands(engine: str = "uplatex") -> list[list[str]]:
-    """エンジンごとのコンパイルの命令"""
-    if engine not in DVI_ENGINES:
-        return [[engine, "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]]
-    return [[engine, *COMPILE_COMMANDS[0][1:]], COMPILE_COMMANDS[1]]
+def compile_commands(engine: str = "uplatex", passes: int = 1) -> list[list[str]]:
+    """エンジンごとのコンパイルの命令。passes は TeX を何回通すか（目次の中身を出すには2回）"""
+    tex = [[engine, *COMPILE_COMMANDS[0][1:]]] * passes
+    return tex if engine not in DVI_ENGINES else [*tex, COMPILE_COMMANDS[1]]
 
 
-def compile_tex(tex: str, work_dir: Path, files: dict[str, bytes] | None = None, engine: str = "uplatex") -> Path:
+def compile_tex(tex: str, work_dir: Path, files: dict[str, bytes] | None = None, engine: str = "uplatex", passes: int = 1) -> Path:
     """TeXを work_dir/doc.tex に書いて PDF にし、PDF のパスを返す。失敗したら subprocess.CalledProcessError。
     files（図の画像など）も work_dir に置く。画像は dvipdfmx が大きさを知れるように extractbb で .xbb を作る。
-    engine は uplatex / platex（＋ dvipdfmx）、lualatex、pdflatex"""
+    engine は uplatex / platex（＋ dvipdfmx）、lualatex、pdflatex。passes は TeX を何回通すか（目次があるときは2回）"""
     for name, data in (files or {}).items():
         (work_dir / name).write_bytes(data)
         if engine in DVI_ENGINES and name.lower().endswith((".png", ".jpg", ".jpeg")):
             subprocess.run(["extractbb", name], cwd=work_dir, check=True, capture_output=True, timeout=60)
     (work_dir / "doc.tex").write_text(tex, encoding="utf-8")
-    for command in compile_commands(engine):
+    for command in compile_commands(engine, passes):
         # LuaLaTeX は初回に書体の一覧（キャッシュ）を作るので長めに待つ
         subprocess.run(command, cwd=work_dir, check=True, capture_output=True, timeout=600 if engine == "lualatex" else 120)
     return work_dir / "doc.pdf"
