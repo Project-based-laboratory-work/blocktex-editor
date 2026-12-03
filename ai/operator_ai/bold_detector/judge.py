@@ -1,7 +1,7 @@
 """
 オペレータから呼ばれる入り口。候補の箱が太字かを、本文の箱の線の太さと比べて決める。
 
-    from bold_detector import judge
+    from operator_ai.bold_detector import judge
     results = judge(image_path, candidates=[box1, box2], body=[box3, box4, box5])
     results[0].bold            # 箱の大半の行が太字か（測れなければ None）
     results[0].lines[0].bold   # 1 行目が太字か
@@ -14,8 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
-from bold_detector.lines import split_lines
-from bold_detector.stroke import Box, Stroke, load_gray, measure
+from operator_ai.bold_detector.lines import split_lines
+from operator_ai.bold_detector.stroke import Box, Stroke, load_gray, measure
 
 # 本文の何倍の太さから太字にするか。初めは ikumi さんの image_ai と同じ 1.25 だったが、2026-12-02 に 1.2 にした。
 # 手元のフォント（ヒラギノ角ゴ・明朝 W3/W6、Arial、Times New Roman、Georgia）で描いた画像で、14px の太字が 1.09〜1.22、

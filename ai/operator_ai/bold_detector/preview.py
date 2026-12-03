@@ -1,7 +1,7 @@
 """
 本物のスクショで太字のモデルを確かめるための道具。判定を画像に描いて保存し、行ごとの比を表示する。
 
-    python -m bold_detector.preview ../ocr/sample/eng ../ocr/sample/jphorizon --out 出力先 [--absolute]
+    python -m operator_ai.bold_detector.preview ../ocr/sample/eng ../ocr/sample/jphorizon --out 出力先 [--absolute]
 
   1. tesseract:up2 で読み、Tesseract の段落（block_num, par_num）をブロック、line_num を行とする
      （レイアウト解析の本番は natsuko さんの layout.py。ここでは main にある tesseract_ocr だけを使う）
@@ -17,9 +17,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from bold_detector.body import select_body
-from bold_detector.judge import BOLD_RATIO, judge
-from bold_detector.stroke import load_gray
+from operator_ai.bold_detector.body import select_body
+from operator_ai.bold_detector.judge import BOLD_RATIO, judge
+from operator_ai.bold_detector.stroke import load_gray
 from image_common.preprocess import apply_preprocess
 from tesseract_ocr.ir_adapter import DEFAULT_LANG, DEFAULT_OEM, DEFAULT_PSM, run_tesseract
 from tesseract_ocr.presets import PRESETS

@@ -2,8 +2,8 @@ import cv2
 import numpy as np
 import pytest
 
-from bold_detector.body import MIN_BODY_LINES, select_body
-from bold_detector.stroke import measure
+from operator_ai.bold_detector.body import MIN_BODY_LINES, select_body
+from operator_ai.bold_detector.stroke import measure
 
 
 def block(n_lines: int, height: float = 10.0, top: float = 0.0) -> list[tuple]:

@@ -2,9 +2,9 @@ import cv2
 import numpy as np
 import pytest
 
-from bold_detector import judge
-from bold_detector.judge import BOLD_RATIO
-from bold_detector.lines import runs, split_lines
+from operator_ai.bold_detector import judge
+from operator_ai.bold_detector.judge import BOLD_RATIO
+from operator_ai.bold_detector.lines import runs, split_lines
 
 W, H = 600, 400
 FONT = cv2.FONT_HERSHEY_SIMPLEX

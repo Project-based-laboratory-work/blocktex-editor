@@ -7,8 +7,8 @@ operator_ai の DESIGN.md（natsuko・chihiro が合意）の「太字のモデ�
 ## 使い方
 
 ```python
-from bold_detector import judge
-from bold_detector.body import select_body
+from operator_ai.bold_detector import judge
+from operator_ai.bold_detector.body import select_body
 
 # 本文の箱を、ラベルを使わずに選ぶ。blocks[i] = ブロック i の行の箱（OCR の行。座標の単位は何でもよい）
 body_ids = select_body(blocks)
@@ -87,7 +87,7 @@ Tesseract（`tesseract:up2`）でブロックと行を取り、本文を選ん�
 
 ```bash
 cd ai
-.venv/bin/python -m bold_detector.preview ../ocr/sample/jphorizon --out /tmp/bold_preview
+.venv/bin/python -m operator_ai.bold_detector.preview ../ocr/sample/jphorizon --out /tmp/bold_preview
 ```
 
 灰色 = ブロック、青 = 本文に選んだ箱、赤 = 太字の行、緑 = 太字でない行、黄 = 測れない行。行の横に比を書く。`--absolute` で文字の大きさで割らずに比べる。
@@ -98,7 +98,7 @@ cd ai
 
 ```bash
 cd ai
-.venv/bin/python -m pytest bold_detector -q
+.venv/bin/python -m pytest operator_ai/bold_detector -q
 ```
 
 - `tests/test_bold_detector_stroke.py`：線の太さ、ダークモード、日本語のパス
