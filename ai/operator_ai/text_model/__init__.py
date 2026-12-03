@@ -3,6 +3,6 @@
 コードのブロックは行頭の空白（字下げ）を戻す。
 """
 
-from text_model.read import Line, TextBlock, TextResult, read_text
+from operator_ai.text_model.read import Line, TextBlock, TextResult, read_text
 
 __all__ = ["read_text", "TextBlock", "TextResult", "Line"]

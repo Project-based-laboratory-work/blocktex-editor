@@ -1,7 +1,7 @@
 """
 文字のモデルの入り口。② オペレータから text・code のブロックを受け取り、ラベル・見出しレベル・太字を付けて返す。
 
-    from text_model import read_text
+    from operator_ai.text_model import read_text
     results = read_text(image_path, blocks)   # blocks: ページの text・code のブロック全部（読み順）
     results[0].label, results[0].level, results[0].bold, results[0].lines
 
@@ -16,11 +16,11 @@ from typing import Any, Protocol, Sequence
 
 import numpy as np
 
-from bold_detector import judge
-from bold_detector.body import select_body
-from bold_detector.stroke import load_gray, measure
-from text_model.code import restore_indent
-from text_model.label import label_block, median, title_labels
+from operator_ai.bold_detector import judge
+from operator_ai.bold_detector.body import select_body
+from operator_ai.bold_detector.stroke import load_gray, measure
+from operator_ai.text_model.code import restore_indent
+from operator_ai.text_model.label import label_block, median, title_labels
 
 Bbox = tuple[float, float, float, float]
 
