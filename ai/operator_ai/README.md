@@ -429,8 +429,13 @@ val（854枚）での結果（[results/val/analysis/route.md](results/val/analys
 ```bash
 python -m operator_ai.assemble 画像.png --out 画像.ir.json   # 1枚をラベル付きIRにする（OCR の設定は ① が選ぶ。--ocr tesseract:invert で決め打ちもできる）
 python -m operator_ai.assemble --eval val                     # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
+python -m operator_ai.assemble --eval val --table paddle      # 表のモデルをつないで、表の中身を採点する（CPU で約10分）
 python -m pytest operator_ai/tests/test_assemble.py
 ```
+
+**入口は `predict(画像のパス, table="paddle", ocr=None) -> IRDocument`**（評価の登録簿 `evaluation/models.json` の `entry` に書く形。`image_ai.pipeline:predict` と同じ）。
+重いモデルは最初の1回だけ読み込み、2回目からは使い回す（`load_models`）。表のモデルは既定で [paddle_table](../paddle_table/README.md)（`pip install -r paddle_table/requirements.txt` が要る）。
+PaddleOCR が入っていないときも止まらず、表は箱だけ書き、理由を `params["errors"]` に残す。`table="none"` で表のモデルを呼ばない。
 
 - 流れ：① オペレータ（`train.py` の保存したモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け → **文字だけ ① が選んだ OCR の行に入れ替える**（`layout.attach_lines`）→ 各モデルを呼んで IR を書く。振り分けを up2 の行で決めるのは、しきい値を up2 で決めたため
 - ① の OCR の行は、行の真ん中が入るブロックに入れる。どのブロックにも入らない行（up2 が読まなかった文字）は、近いものどうし段落にまとめ、真上のブロックの後に入れる
@@ -448,6 +453,18 @@ python -m pytest operator_ai/tests/test_assemble.py
 - ① は 854 枚のうち 289 枚で up2 以外を選んだ（EasyOCR up2_lowtext 141 枚など）。IR の決めごとに合わない要素は 0
 - ラベルで見ると、code f1 0.82・math 0.75・table 0.92・figure 0.98。見出し・段落などのラベルは、文字のモデル（chihiro）が入ると付く
 - （数式を足す前に測ったもの）どのブロックにも入らない行を1行ずつのブロックにしたときは、ページ全体の CER 0.145 だが f1 0.711（細切れの箱が増える）。段落にまとめると f1 は 0.724 に上がるが、CER は 0.149 になる。ページ全体の CER は、ブロックの中の行の位置を高さで等分して決める（`score_all.split_lines`）ので、大きさの違う行（見出しと本文）が1つのブロックに入ると、行を別の正解のブロックに数えてしまうことがある
+
+表のモデル（paddle_table）をつないだときの、val の表の中身（`--eval val --table paddle`、2026-12-03、[results/val/analysis/assemble_table.md](results/val/analysis/assemble_table.md)）：
+
+| 正解の表 | 表と振り分けた数 | 対応した数 | 中身が入った割合 | 行の数が合う割合（折り返しの無い表） | 表の文字の CER | 1つあたりの時間 | モデルのエラー |
+|---|---|---|---|---|---|---|---|
+| 236 | 237 | 217 | 1.000 | 0.916（179個） | 0.122 | 1.8 秒（CPU） | 1 |
+
+- 対応した表は全部に中身（`cells`）が入った。モデルの中で例外が出たのは1つで、そのページも止まらずに読めた（表は箱だけ）
+
+- image_dataset の正解の表には `cells` が無く、`text`（セルを空白・行を改行でつないだもの）だけなので、表の文字の CER（空白・改行は無視）で比べる
+- 行の数は、折り返しの無い表（正解の text のどの行も同じ数の語に分かれる表）だけで比べる。正解の text は見た目の行で区切るため、セルの中で折り返した表では、正しく1行にまとめても合わない
+- 本物の表の画像（10枚、`~/Documents/project experiment/sample/jptable`。他人の資料なのでリポジトリには入れない）でも動かした。表の行が多く罫線のはっきりした表（18〜28行）は行・列とも読めた。一方、**行の間に横線が無い表で、全部の行が1つのセルにまとまってしまうもの**（10枚中2〜3枚）と、**1つの表がレイアウト解析で縦に分かれて、1列の表がいくつもできるもの**（2枚）があった。本物のスクショでの調整（土曜）で直す
 
 ## 進め方
 
@@ -556,6 +573,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-03 | `assemble.py` に表のモデル（paddle_table）をつなぎ、入口 `predict(画像, table="paddle", ocr=None)` を足した（評価の登録簿・エディタから呼ぶ形）。モデルは `load_models` が1回だけ読み込み、読み込めないときは呼ばずに理由を `params["errors"]` に残す。表の中身の採点 `--eval val --table paddle` を足した。val で表の文字の CER 0.122、折り返しの無い表の行の数 0.916。DESIGN.md の表・数式のモデルを natsuko の PaddleOCR 版に書き換えた（数式は作っている途中）。ikumi の `table_math.py`（#77）はオペレータからは呼ばないと DESIGN.md に書いた（どうするかは ikumi と相談する）。`evaluation/models.json` への登録はまだ（natsuko のファイルではないので頼む） | natsuko |
 | 2026-12-02 | `route.py` で罫線の無い表を足した。「表N」のキャプションのすぐ下の墨の行から、2列以上に分かれる行が続くところを表にする（セルに文章が入った表・段落に混ざった表）。罫線から見つけた表が見出しの行だけなら、墨で見つけた行まで広げる。数字の表は空白で区切られた数字だけ数える（数式を表にしない）。val で表の再現率 / 適合率 0.90 / 0.87 → 0.92 / 0.92、f1 0.727 → 0.729（① の OCR の行に入れ替えたもの）。test はまだ見ていない | natsuko |
 | 2026-12-02 | `route.py` で取りこぼしていた数式を足した。別行立てでなくても読み違えた文字の並び（日本語が少なく記号が3割以上・自信度が低い）は数式にする。段落に混ざった数式の行を切り出す。読まなかった墨を探す前に長い直線（ページの縁）を消す。val で数式の再現率 / 適合率 0.65 / 0.81 → 0.72 / 0.77、f1 0.724 → 0.727（① の OCR の行に入れ替えたもの）。test はまだ見ていない | natsuko |
 | 2026-12-02 | `assemble.py` に ① オペレータをつないだ。OCR の設定は ① が選び、レイアウト解析・振り分けは up2 のまま、文字だけ ① が選んだ OCR の行に入れ替える。どのブロックにも入らない行は段落にまとめて読み順に入れる（`attach_lines` を変えた。墨から見つけた数式のブロックを消してしまう誤りも直した）。val で f1 0.719 → 0.724、ページ全体の CER 0.154 → 0.149。test はまだ見ていない | natsuko |

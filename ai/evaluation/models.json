@@ -69,5 +69,13 @@
         "outputs": ["bbox", "text", "label", "runs"],
         "params": {"dpi": 200},
         "note": "easyocr と、image_layout・image_table・math_ocr・image_deco の重み（各 checkpoints/）が必要。文字は EasyOCR で読む"
+    },
+    {
+        "id": "operator",
+        "name": "オペレータAI（① OCR の設定選び＋レイアウト解析＋② 振り分け）",
+        "entry": "operator_ai.assemble:predict",
+        "input": "image",
+        "outputs": ["bbox", "text", "label"],
+        "params": {"dpi": 200}
     }
 ]
