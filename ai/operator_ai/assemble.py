@@ -5,7 +5,8 @@
     python -m operator_ai.assemble --eval val    # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
     python -m operator_ai.assemble --eval val --table paddle   # 表のモデルをつないで、表の中身を採点する
 
-評価の登録簿（evaluation/models.json）・エディタからは predict(画像) を呼ぶ（表のモデルは既定で paddle_table）。
+評価の登録簿（evaluation/models.json）・エディタからは predict(画像) を呼ぶ
+（文字のモデルは既定で chihiro の text_model、表のモデルは既定で paddle_table）。
 
 流れ：① オペレータ（train.py のモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け
      → 文字だけ ① が選んだ OCR の行に入れ替える → 各モデルを呼んで IR を書く
@@ -215,6 +216,21 @@ def run(image_path: str, models: Models | None = None, setting: str | None = Non
 # 入口（評価の登録簿 evaluation/models.json の entry から呼ぶ。エディタで画像を読み込んだときもここ）
 # ---------------------------------------------------------------------------
 
+def chihiro_text_reader() -> ReadText:
+    """文字のモデル（chihiro の text_model。中で太字のモデルも呼ぶ）。
+    PR #83 で operator_ai/text_model/ に移るので、そちらを先に探し、無ければ今の場所（ai/text_model/）を使う"""
+    try:
+        from operator_ai.text_model import read_text
+    except ModuleNotFoundError as e:
+        if e.name not in ("operator_ai.text_model",):
+            raise
+        from text_model import read_text
+    return read_text
+
+
+TEXT_MODELS: dict[str, Callable[[], ReadText] | None] = {"chihiro": chihiro_text_reader, "none": None}
+
+
 def paddle_table_reader() -> ReadTable:
     """表のモデル（paddle_table）。読み込みが重いので、load_models から1回だけ呼ぶ"""
     from paddle_table.predict import PaddleTable
@@ -237,26 +253,34 @@ def _load(key: str, loader: Callable[[], Any]) -> Any:
     return _loaded[key]
 
 
-def load_models(table: str = "paddle") -> tuple[Models, list[str]]:
+def _pick(kind: str, name: str, choices: dict[str, Callable[[], Any] | None], errors: list[str]) -> Any:
+    """名前のモデルを読み込む。"none" なら None。読み込めなければ None にして、理由を errors に足す"""
+    if name not in choices:
+        raise ValueError(f"{kind}={name!r} は無い（使えるのは {', '.join(choices)}）")
+    loader = choices[name]
+    if loader is None:
+        return None
+    got = _load(f"{kind}:{name}", loader)
+    if isinstance(got, str):
+        errors.append(got)
+        return None
+    return got
+
+
+def load_models(table: str = "paddle", text: str = "chihiro") -> tuple[Models, list[str]]:
     """名前からモデルを揃える（2回目からは読み込み済みを使う）。読み込めなかったモデルは呼ばず、理由を返す"""
-    if table not in TABLE_MODELS:
-        raise ValueError(f"table={table!r} は無い（使えるのは {', '.join(TABLE_MODELS)}）")
     errors: list[str] = []
-    read_table = None
-    loader = TABLE_MODELS[table]
-    if loader is not None:
-        got = _load(f"table:{table}", loader)
-        if isinstance(got, str):
-            errors.append(got)
-        else:
-            read_table = got
-    return Models(read_table=read_table), errors
+    read_text = _pick("text", text, TEXT_MODELS, errors)
+    read_table = _pick("table", table, TABLE_MODELS, errors)
+    return Models(read_text=read_text, read_table=read_table), errors
 
 
-def predict(image_path: str, table: str = "paddle", ocr: str | None = None) -> IRDocument:
-    """画像1枚 → ラベル付きIR（1ページ）。table は表のモデル（paddle / none）、ocr を渡すと ① を飛ばす"""
-    models, errors = load_models(table)
+def predict(image_path: str, table: str = "paddle", ocr: str | None = None, text: str = "chihiro") -> IRDocument:
+    """画像1枚 → ラベル付きIR（1ページ）。text は文字のモデル（chihiro / none）、table は表のモデル（paddle / none）、
+    ocr を渡すと ① を飛ばす"""
+    models, errors = load_models(table, text)
     doc = run(image_path, models, setting=ocr)
+    doc.params["text"] = text
     doc.params["table"] = table
     if errors:
         doc.params["errors"] = errors + doc.params.get("errors", [])
@@ -390,7 +414,7 @@ def evaluate_tables(dataset: str, limit: int | None = None, table: str = "paddle
 
     from evaluation.metrics import char_errors, match
 
-    models, errors = load_models(table)
+    models, errors = load_models(table, text="none")  # 表の中身だけ採点する
     if errors:
         raise SystemExit(errors[0])
     r = {"n": 0, "gt": 0, "pred": 0, "pairs": 0, "filled": 0, "plain": 0, "rows_ok": 0, "errors": 0, "chars": 0,
@@ -445,6 +469,8 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--table", choices=list(TABLE_MODELS), default=None,
                         help="表のモデル（省くと paddle）。--eval と一緒に使うと、表の中身を採点する")
+    parser.add_argument("--text", choices=list(TEXT_MODELS), default="chihiro",
+                        help="文字のモデル（省くと chihiro。none で呼ばない）")
     args = parser.parse_args()
     if args.eval and args.table:
         result = evaluate_tables(args.eval, args.limit, args.table)
@@ -458,7 +484,7 @@ def main() -> None:
         return
     if not args.image:
         parser.error("画像か --eval を指定してください")
-    text = json.dumps(to_dict(predict(args.image, table=args.table or "paddle", ocr=args.ocr)), ensure_ascii=False, indent=2)
+    text = json.dumps(to_dict(predict(args.image, table=args.table or "paddle", ocr=args.ocr, text=args.text)), ensure_ascii=False, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     else:
