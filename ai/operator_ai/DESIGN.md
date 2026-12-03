@@ -11,8 +11,11 @@
  → ① オペレータ（ページ単位。画像全体を見て OCR と設定を選ぶ。学習版 train.py）
  → ① が選んだ OCR で読む ＋ レイアウト解析（tesseract:up2 で固定。ブロック・行・座標）
  → ② オペレータ（ブロック単位。ルール。ブロックごとに回す先 route を決める）
-      ├ text   → 文字のモデル（chihiro。中で太字のモデル bold_detector も呼ぶ）
-      ├ code   → 文字のモデル（chihiro。字下げの空白を戻す）
+      │   text / code / table / math / figure を見分けるのはここ（route.py。枠付きのコードは layout.py）
+      ├ text・code → 文字のモデル（chihiro）。text と code のブロックを全部まとめて1回呼ぶ
+      │     ├ text（code=False）→ 太字のモデル bold_detector を呼んで太字を測り、ラベル（見出し・段落など）を付ける
+      │     └ code（code=True） → コードかどうかは判定し直さない。字下げの空白を戻して label="code" で返すだけ
+      │                           （太字のモデルには回さない）
       ├ table  → 表のモデル（natsuko の paddle_table）
       ├ math   → 数式のモデル（natsuko が PaddleOCR で作る。作っている途中）
       └ figure → モデルは呼ばない（IR に bbox だけ書く。切り抜きは後ろの common/figures.py）
@@ -43,7 +46,7 @@
 - 1画像 ＝ 1ページ。`extractor="operator"`・`structurer="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
 - `elements` は読み順
 - 後ろはこれまでと同じ：`common/blocks.py` でエディタ用JSONにし、`common/figures.py` で図を切り抜く
-- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（モデルは包む側で1回だけ読み込む）。エディタ・評価の登録簿からは `predict(画像)` を呼び、使うモデルは `load_models` が名前から揃える
+- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（モデルは包む側で1回だけ読み込む）。エディタ・評価の登録簿からは `predict(画像)` を呼び、使うモデルは `load_models` が名前から揃える（今つないでいるのは文字のモデル `text="chihiro"` と表のモデル `table="paddle"`。数式はまだ）
 
 | route | IR に書くもの | モデルを呼ばなかった・失敗したとき |
 |---|---|---|
