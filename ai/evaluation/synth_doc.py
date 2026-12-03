@@ -236,9 +236,12 @@ def random_layout(rng: random.Random, lang: str, two_column: bool = False) -> La
 # sectsty は jsarticle 系・jlreq では使えない（パッケージがエラーで止める）ので article だけ
 HEADING_STYLES = ["plain", "starred", "titlesec", "sectsty"]
 HEADING_STYLE_CLASSES = {"sectsty": {"article"}}
+# 使う見出しは全部書式を決める（jlreq は見出しを独自に定義するので、決めていない \subsubsection が
+# titlesec の「No format for this command」で止まった）
 TITLESEC = r"""\usepackage{titlesec}
 \titleformat{\section}{\Large\sffamily\bfseries}{\thesection}{1em}{}
 \titleformat{\subsection}{\large\sffamily\bfseries}{\thesubsection}{1em}{}
+\titleformat{\subsubsection}{\normalsize\sffamily\bfseries}{\thesubsubsection}{1em}{}
 """
 SECTSTY = r"""\usepackage{sectsty}
 \allsectionsfont{\sffamily\centering}

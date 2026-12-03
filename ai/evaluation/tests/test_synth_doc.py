@@ -169,6 +169,7 @@ def test_layout_measures_wrapped_column():
 def test_styles_preamble():
     head = preamble(styles=Styles(heading="titlesec", lists="enumitem", links=True))
     assert r"\usepackage{titlesec}" in head and r"\usepackage{enumitem}" in head
+    assert r"\titleformat{\subsubsection}" in head  # jlreq では、書式を決めていない見出しで titlesec が止まる
     # hyperref は最後に。setpagesize=false でないと、jsarticle の \mag の分だけ用紙が縮む
     assert r"\usepackage[dvipdfmx,colorlinks,setpagesize=false]{hyperref}" in head
     assert head.index("hyperref") > head.index("titlesec")
