@@ -27,6 +27,7 @@
 
 import argparse
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -59,6 +60,9 @@ LOOSE_LABELS = {"figure", "table", "math"}  # 四角を座標AIのままにす�
 INDENT_MIN, INDENT_MAX = 0.6, 3.0  # 段落の1行目の字下げとみなす、左端のずれ（行の高さに対する倍率）
 SHORT_END = 1.5  # 行の右端が、ブロックの右端から行の高さのこの倍より手前で終わっていたら「段落の最後の行」とみなす
 MARK_ZOOM = 2  # 帯の中の小さな文字（ページ番号）は、切り抜いてこの倍に拡大してから読む。そのままだと EasyOCR が見つけない
+HEADING_MAX_CHARS = 30  # これより長い行は、番号で始まっても見出しにしない（image_rule_based の NUMBERED_HEADING_MAX_CHARS と同じ）
+NAME_TOP = 0.35  # 数式と言われた英字の名前だけの行を著者に直すのは、ページの上からこの割合まで（タイトルの下）
+NAME_PATTERN = re.compile(r"[A-Z][A-Za-z.\-]+(\s+[A-Z][A-Za-z.\-]+){1,3}")  # 「Taro Yamada」のような英字の名前
 RELATIONS = {"=", "<", ">", r"\leq", r"\geq", r"\neq", r"\approx", r"\equiv", r"\sim", r"\simeq", r"\propto"}
 
 Box = tuple[float, float, float, float]  # 画素
@@ -209,6 +213,52 @@ def split_paragraphs(blocks: list[Block]) -> list[Block]:
                 start = k
         out.append(Block("paragraph", b.box, [l for row in rows[start:] for l in row]))
     return out
+
+
+def is_heading_row(text: str) -> bool:
+    """「1.1 Related Work」のような、番号で始まる短い1行（文の終わり方をしていない）"""
+    from image_rule_based.image_classifier import NUMBERED_HEADING_PATTERN, SENTENCE_END_PATTERN
+
+    text = text.strip()
+    return (len(text) <= HEADING_MAX_CHARS and NUMBERED_HEADING_PATTERN.match(text) is not None
+            and SENTENCE_END_PATTERN.search(text) is None)  # fmt: skip
+
+
+def split_headings(blocks: list[Block]) -> list[Block]:
+    """座標AIが段落・箇条書きにくっつけてしまった見出しを切り出す。ブロックの中の、番号で始まる短い行を
+    1つの見出しのブロックにし、その前後を元のラベルのブロックにする"""
+    out = []
+    for b in blocks:
+        rows = rows_of(b.lines)
+        if b.label not in ("paragraph", "list") or len(rows) < 2:
+            out.append(b)
+            continue
+        part: list[Line] = []
+        for row in rows:
+            if is_heading_row(" ".join(l.text for l in row)):
+                if part:
+                    out.append(Block(b.label, b.box, part))
+                out.append(Block("heading", b.box, list(row)))
+                part = []
+            else:
+                part += row
+        if part:
+            out.append(Block(b.label, b.box, part))
+    return out
+
+
+def fix_authors(blocks: list[Block], height: float) -> None:
+    """座標AIが著者を日付・数式と言ったものを直す。日付には必ず数字がある（「2026-01-04」「2026 年1 月14 日」）。
+    ページの上のほうの、英字の名前だけの1行の数式は著者"""
+    for b in blocks:
+        text = block_text(b.lines).strip()
+        if not text:
+            continue
+        if b.label == "date" and not any(ch.isdigit() for ch in text):
+            b.label = "author"
+        elif (b.label == "math" and len(rows_of(b.lines)) == 1 and b.box[3] < NAME_TOP * height
+              and NAME_PATTERN.fullmatch(text)):  # fmt: skip
+            b.label = "author"
 
 
 def fit_boxes(blocks: list[Block]) -> None:
@@ -426,7 +476,8 @@ def predict(image_path: str, layout_checkpoint: str = LAYOUT_CHECKPOINT, table_c
     with Image.open(image_path) as opened:
         image = opened.convert("L")
     blocks, orphans = assign_lines(detect_blocks(image_path, layout_checkpoint), read_lines(np.asarray(image)) if ocr else [])
-    blocks = split_paragraphs(blocks + orphan_blocks(orphans, image.height))
+    blocks = split_headings(split_paragraphs(blocks + orphan_blocks(orphans, image.height)))
+    fix_authors(blocks, image.height)
     fit_boxes(blocks)
     margin_others(blocks, image.height)
     if ocr:
