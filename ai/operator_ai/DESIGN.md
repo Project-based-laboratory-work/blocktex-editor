@@ -138,10 +138,10 @@ class TextResult:
 
 ## 太字のモデル（bold_detector、chihiro）
 
-chihiro の設計（`ai/bold_detector/`、ブランチ `feature/bold-detector`）。**オペレータは直接呼ばず、文字のモデルが中で呼ぶ。** `judge` の呼び方と `BoxResult` の形は変えない（太字だけ試したいときは、今までどおり `judge` を直接呼べる）。
+chihiro の設計（`ai/operator_ai/bold_detector/`、ブランチ `feature/bold-detector`）。**オペレータは直接呼ばず、文字のモデルが中で呼ぶ。** `judge` の呼び方と `BoxResult` の形は変えない（太字だけ試したいときは、今までどおり `judge` を直接呼べる）。
 
 ```python
-from bold_detector import judge
+from operator_ai.bold_detector import judge
 results = judge(image_path, candidates=[...], body=[...])  # -> list[BoxResult]（candidates と同じ順）
 ```
 

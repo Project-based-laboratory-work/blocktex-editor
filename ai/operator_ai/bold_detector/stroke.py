@@ -1,7 +1,7 @@
 """
 行の箱の部分の、文字の線の太さを測る。
 
-    from bold_detector.stroke import load_gray, measure
+    from operator_ai.bold_detector.stroke import load_gray, measure
     gray = load_gray("screenshot.png")
     m = measure(gray, (x0, y0, x1, y1))   # 箱は元の画像の px
     m.stroke       # 線の太さ（画素）

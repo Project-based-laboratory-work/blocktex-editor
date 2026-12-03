@@ -3,6 +3,6 @@
 本文の箱の太さ（中央値）の BOLD_RATIO 倍以上なら太字とみなす。
 """
 
-from bold_detector.judge import BoxResult, LineResult, judge
+from operator_ai.bold_detector.judge import BoxResult, LineResult, judge
 
 __all__ = ["judge", "BoxResult", "LineResult"]

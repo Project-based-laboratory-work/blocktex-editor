@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from bold_detector.stroke import load_gray, measure, stroke_width, to_ink
+from operator_ai.bold_detector.stroke import load_gray, measure, stroke_width, to_ink
 
 
 def bars(thickness: int, dark: bool = False) -> np.ndarray:

@@ -7,7 +7,7 @@ i の点や「ー」のように行の中で上下に離れた部分は、帯が
 
 import numpy as np
 
-from bold_detector.stroke import Box, crop, to_ink
+from operator_ai.bold_detector.stroke import Box, crop, to_ink
 
 MIN_LINE_GAP = 0.2  # 行の高さ（中央値）のこの倍より細い空白の帯では切らない
 
