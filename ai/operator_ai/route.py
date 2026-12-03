@@ -49,6 +49,8 @@ def is_code_line(line: str) -> bool:
 CAPTION = re.compile(r"^\s*(表|図|Table|Fig\.?|Figure)\s*\d")
 NUMBER = re.compile(r"^[\d\s.,%+\-()]*$")
 NUMBER_TOKEN = re.compile(r"(?<![\w.])[-+]?\d+(\.\d+)?%?(?![\w.])")
+TABLE_NUMBER = re.compile(r"\d\d|\d\.\d|%")
+ENUMERATED = re.compile(r"^\s*(\(\d{1,2}\)|\d{1,2}\))\s*\S")
 
 # 別行立ての（段の真ん中あたりに1つだけ置かれた）ブロックとみなす条件（ページの幅に対する割合）：
 # 段の真ん中からのずれの最大、段の左端からの字下げの最小、段の右端からの空きの最小
@@ -86,6 +88,8 @@ CAPTION_TABLE_COLUMN_GAP = 1.5  # 列の間とみなす横の空白の最小（�
 CAPTION_TABLE_SPAN_TOLERANCE = 0.03  # 表の行が、1行目（見出し）の左右の端からはみ出してよい幅（ページの幅に対する割合）
 CAPTION_TABLE_MIN_SPLIT_ROWS = 2  # 2列以上に分かれる行の最小数（見出しを含む）
 CAPTION_TABLE_MIN_ROW = 0.3  # 表の行とみなす墨の高さの最小（行の高さの何倍か）
+TABLE_MERGE_GAP = 2.0  # 表どうしをまとめる上下のすき間の最大（行の高さの何倍か）
+TABLE_MERGE_OVERLAP = 0.8  # 横の範囲の重なりの最小（狭いほうの表の幅に対する割合）
 HEADER_ONLY_TABLE_LINES = 3.0  # 罫線から見つけた表を墨の行まで広げるのは、この高さ（行の何行分か）以下のとき（見出しの行だけの表）
 # OCR が読まなかった数式とみなす墨のかたまりの高さの最小（行の何行分か。小さな汚れ・点を拾わないように）
 UNREAD_MATH_MIN_LINES = 0.6
@@ -144,7 +148,11 @@ def is_number_table(block: Block) -> bool:
     """罫線の無い表：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占める。
     数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）"""
     lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
-    rows = sum(sum(bool(NUMBER_TOKEN.fullmatch(w)) for w in ln.split()) >= 2 for ln in lines)
+    rows = 0
+    for ln in lines:
+        numbers = [w for w in ln.split() if NUMBER_TOKEN.fullmatch(w)]
+        # 表らしい数字（2桁以上・小数・%）が1つは要る（分数の分子・分母の「1 1 1」「2 3 4」だけの行は数えない）
+        rows += len(numbers) >= 2 and any(TABLE_NUMBER.search(w) for w in numbers)
     return rows >= TABLE_MIN_NUMBER_ROWS and rows * 2 >= len(lines)
 
 
@@ -164,6 +172,9 @@ def route_of(block: Block, blocks: list[Block]) -> str:
         if f["japanese"] < MAX_JAPANESE_MATH and conf is not None and conf < 0.7:
             return "math"
         return "text"
+    if ENUMERATED.match(block.text or "") and f["japanese"] < MAX_JAPANESE and \
+            (f["symbols"] >= MATH_MIN_SYMBOLS or low_conf) and f["code_lines"] < CODE_MIN_LINES:
+        return "math"  # 左端に番号の付いた別行立ての数式（「(1) lim … = …」）。字下げが無いので is_display にならない
     if f["japanese"] < MAX_JAPANESE and f["code_lines"] >= CODE_MIN_LINES:
         return "code"
     if f["japanese"] < MAX_JAPANESE and f["symbols"] >= MATH_GARBLED_SYMBOLS and low_conf:
@@ -404,6 +415,40 @@ def find_captioned_tables(blocks: list[Block], image) -> list[Block]:
     return blocks
 
 
+def merge_tables(blocks: list[Block]) -> list[Block]:
+    """上下に近く（すき間が行の TABLE_MERGE_GAP 倍以下）、横の範囲がほぼ同じ表どうしを1つにする
+    （罫線の付き方で、見出しの部分と本体が別の表に分かれたもの）。間の文字（行の名前など）も吸い込む。
+    間にキャプション（「表2」）があれば別の表"""
+    from operator_ai.layout import sort_lines
+
+    line = _line_height(blocks)
+    changed = True
+    while changed:
+        changed = False
+        tables = sorted((b for b in blocks if b.route == "table"), key=lambda b: b.bbox[1])
+        for a, b in zip(tables, tables[1:]):
+            gap = b.bbox[1] - a.bbox[3]
+            shared = min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0])
+            narrower = min(a.bbox[2] - a.bbox[0], b.bbox[2] - b.bbox[0])
+            if not (-line <= gap <= TABLE_MERGE_GAP * line and shared >= TABLE_MERGE_OVERLAP * narrower):
+                continue
+            box = _union_box([a.bbox, b.bbox])
+            between = [c for c in blocks if c is not a and c is not b and c.route != "figure"
+                       and box[1] <= (c.bbox[1] + c.bbox[3]) / 2 <= box[3] and c.bbox[0] >= box[0] - line and c.bbox[2] <= box[2] + line]
+            if any(CAPTION.match(c.text or "") for c in between):
+                continue
+            lines = [ln for c in (a, b, *between) for ln in c.lines or []]
+            table = Block(bbox=_union_box([box] + [c.bbox for c in between]), kind="table", route="table",
+                          lines=sort_lines(lines))
+            gone = {id(a), id(b), *(id(c) for c in between)}
+            at = next(i for i, c in enumerate(blocks) if id(c) in gone)
+            blocks = [c for c in blocks if id(c) not in gone]
+            blocks.insert(min(at, len(blocks)), table)
+            changed = True
+            break
+    return blocks
+
+
 def _overlap_share(a: Bbox, b: Bbox) -> float:
     """a と b の重なりの、小さいほうの面積に対する割合"""
     w = min(a[2], b[2]) - max(a[0], b[0])
@@ -499,7 +544,7 @@ def assign_routes(blocks: list[Block], image=None) -> list[Block]:
     if image is None:
         return merged
     # 罫線の無い表をキャプションから探してから、読めなかった数式を足し、読めた数式の切れ端ともう一度まとめる
-    merged = find_captioned_tables(merged, image)
+    merged = merge_tables(find_captioned_tables(merged, image))
     return expand_math(merge_fragments(find_unread_math(merged, image)), image)
 
 

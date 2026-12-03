@@ -181,3 +181,37 @@ def test_grid_rule_ending_at_vertical_rule_is_not_a_fraction_bar():
     ink = layout.ink_mask(image)
     top = [s for s in layout.find_segments(ink, 20.0) if s.horizontal][0]
     assert not layout.is_inline_bar(top, ink, 20.0)
+
+
+def test_axes_of_plot_without_frame_are_figure():
+    image = np.full((H, W, 3), 255, np.uint8)
+    image[200:500, 200:202] = 0  # 縦軸
+    image[498:500, 200:600] = 0  # 横軸（左下でつながる）
+    for k in range(20):  # グラフの点
+        x, y = 230 + k * 18, 470 - k * 12
+        image[y:y + 5, x:x + 5] = 0
+    body = [(100, 100, 700, 120)]  # ページの本文の1行（行の高さ 20px を測るため）
+    assert [r.kind for r in regions(image, body)] == ["figure"]
+
+
+def test_two_stacked_fraction_bars_are_not_a_table():
+    image = np.full((H, W, 3), 255, np.uint8)
+    image[300:302, 380:450] = 0  # 上の分数の線（行の高さの3.5倍）
+    image[340:342, 380:450] = 0  # 下の分数の線（同じ長さ・同じ位置）
+    image[315:327, 400:430] = 0  # 間の墨
+    assert regions(image, [(380, 310, 450, 330)]) == []
+
+
+def test_framed_plot_with_few_text_lines_is_figure_but_framed_code_is_code():
+    image = np.full((H, W, 3), 255, np.uint8)
+    image[200:202, 200:600] = 0
+    image[498:500, 200:600] = 0
+    image[200:500, 200:202] = 0
+    image[200:500, 598:600] = 0
+    for k in range(20):
+        x, y = 230 + k * 18, 470 - k * 12
+        image[y:y + 5, x:x + 5] = 0
+    body = [(100, 100, 700, 120)]
+    assert [r.kind for r in regions(image, body)] == ["figure"]
+    code_lines = [(210, 210 + 22 * k, 590, 230 + 22 * k) for k in range(12)]
+    assert [r.kind for r in regions(image, body + code_lines)] == ["code"]

@@ -50,7 +50,13 @@ MAX_THICKNESS = 0.006
 EDGE_TOLERANCE = 0.008
 EDGE_COVERAGE = 0.8
 # 横線だけの表：左右の端のずれの最大（ページの幅に対する割合）と、線と線の間の最大（ページの高さに対する割合）
-HLINE_ALIGN = 0.02
+HLINE_ALIGN = 0.006
+# 横線だけの表の最小の幅（行の高さの何倍か）。上下に重なった分数の線（同じ長さのことがある）を表にしない
+HLINE_CHAIN_MIN_WIDTH = 5.0
+# 枠の無いグラフ：軸の長さの最小（行の高さの何倍か）と、内側で OCR の行が占めてよい面積の割合の最大
+GRAPH_MIN_AXIS = 4.0
+GRAPH_MAX_TEXT = 0.3
+GRAPH_MIN_INK = 0.002  # 内側の墨の割合の最小（点だけのグラフは墨が少ない）
 HLINE_MAX_GAP = 0.8
 # 線と線の間に「文字がある」とみなす、墨の割合の最小
 MIN_INK_BETWEEN = 0.01
@@ -157,6 +163,7 @@ def find_regions(segments: list[Segment], line_boxes: list[tuple[float, float, f
     """罫線から表・図・枠付きコードの範囲を見つける。line_boxes は OCR の行の箱（px）、ink は ink_mask"""
     height, width = ink.shape
     tol = max(3.0, EDGE_TOLERANCE * min(width, height))
+    line_h = statistics.median(b[3] - b[1] for b in line_boxes) if line_boxes else 0.0
     used: set[int] = set()
     regions: list[Region] = []
 
@@ -194,16 +201,20 @@ def find_regions(segments: list[Segment], line_boxes: list[tuple[float, float, f
         elif not has_text and len(hs) >= 2:
             kind = "figure"  # 中に何も無い枠（ページの端で1辺が切れていても）
         elif top and bottom and left and right:
-            kind = "code"
+            # 四方を囲む枠：中が文字の行で埋まっていれば枠付きのコード、墨はあっても文字が少なければ枠付きのグラフ
+            kind = "figure" if _has_drawing(box, line_boxes, ink, tol) else "code"
         elif len(hs) >= 2:
             kind = "table"  # 縦線が一部だけの表
+        elif is_axes(hs, vs, box, line_boxes, ink, tol, line_h):
+            kind = "figure"  # 枠の無いグラフ（横軸と縦軸が左下でつながった L 字）
         else:
             continue
         regions.append(Region(box, kind))
         used.update(members)
 
     # 2. 横線だけの表：左右の端がそろった横線を上から順につなぐ。線と線の間に文字が無ければ切る
-    rest = sorted((s for i, s in enumerate(segments) if i not in used and s.horizontal), key=lambda s: s.y0)
+    rest = sorted((s for i, s in enumerate(segments) if i not in used and s.horizontal
+                   and s.x1 - s.x0 >= HLINE_CHAIN_MIN_WIDTH * line_h), key=lambda s: s.y0)
     rest = [s for s in rest if not any(_inside(_center((s.x0, s.y0, s.x1, s.y1)), r.bbox) for r in regions)]
     taken = [False] * len(rest)
     for i, first in enumerate(rest):
@@ -226,6 +237,35 @@ def find_regions(segments: list[Segment], line_boxes: list[tuple[float, float, f
             box = (float(min(s.x0 for s in chain)), float(chain[0].y0), float(max(s.x1 for s in chain)), float(chain[-1].y1))
             regions.append(Region(box, "table"))
     return regions
+
+
+def is_axes(hs: list[Segment], vs: list[Segment], box: tuple[float, float, float, float],
+            line_boxes: list[tuple[float, float, float, float]], ink: np.ndarray, tol: float, line_h: float) -> bool:
+    """横線1本と縦線1本が左下でつながった L 字で、内側に文字でない墨（点・線）があるか（枠の無いグラフの軸）"""
+    if len(hs) != 1 or len(vs) != 1 or line_h <= 0:
+        return False
+    h, v = hs[0], vs[0]
+    if not (_near(v.x0, h.x0, tol) and _near(v.y1, h.y1, tol)):
+        return False  # 左下の角でつながっていない
+    if h.x1 - h.x0 < GRAPH_MIN_AXIS * line_h or v.y1 - v.y0 < GRAPH_MIN_AXIS * line_h:
+        return False
+    x0, y0, x1, y1 = box
+    return _has_drawing((x0 + tol, y0, x1, y1 - tol), line_boxes, ink, 0)
+
+
+def _has_drawing(box: tuple[float, float, float, float], line_boxes: list[tuple[float, float, float, float]],
+                 ink: np.ndarray, margin: float) -> bool:
+    """box の中に、文字の行の外の墨（グラフの点・線）があり、文字の行が占める面積が少ないか"""
+    x0, y0, x1, y1 = (int(round(v)) for v in (box[0] + margin, box[1] + margin, box[2] - margin, box[3] - margin))
+    if x1 <= x0 or y1 <= y0:
+        return False
+    area = ink[max(0, y0):y1, max(0, x0):x1].copy()
+    texts = [b for b in line_boxes if _inside(_center(b), box)]
+    for b in texts:
+        area[max(0, int(b[1]) - y0):max(0, int(b[3]) + 1 - y0), max(0, int(b[0]) - x0):max(0, int(b[2]) + 1 - x0)] = False
+    if area.size == 0 or area.mean() < GRAPH_MIN_INK:
+        return False  # 文字のほかに墨が無い（グラフの点・線が無い）
+    return sum(_area(b) for b in texts) < GRAPH_MAX_TEXT * (x1 - x0) * (y1 - y0)
 
 
 def members_of(segments: list[Segment], members: list[int]) -> list[Segment]:

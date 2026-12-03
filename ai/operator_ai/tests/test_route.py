@@ -205,3 +205,31 @@ def test_page_number_at_bottom_is_not_unread_math():
               block(0.1, 0.60, 0.9, ["次に、認識とモデルの画像の文書をレイアウトとして示す。"])]
     maths = [b for b in route.find_unread_math(blocks, image) if b.route == "math"]
     assert len(maths) == 1 and maths[0].bbox[1] < 0.5
+
+
+def test_fraction_numerators_and_denominators_are_not_number_table():
+    fractions = block(0.2, 0.3, 0.8, ["1 1 1 1 1 1", "2 3 4 5 6 7"])
+    assert not route.is_number_table(fractions)
+    assert route.is_number_table(block(0.2, 0.3, 0.8, ["1 2 3", "10 20 30", "4.5 6.7 8.9"]))
+
+
+def test_numbered_display_formula_is_math_but_numbered_japanese_item_is_not():
+    formula = block(0.1, 0.3, 0.9, ["(1) lim (x^2-1)/(x-1) = lim (x+1) = 2"], conf=0.6)
+    assert route.route_of(formula, page_with(formula)) == "math"
+    item = block(0.1, 0.3, 0.9, ["(1) それぞれ微分すれば、次のようになる。"], conf=0.9)
+    assert route.route_of(item, page_with(item)) == "text"
+
+
+def test_header_and_body_tables_split_by_rules_are_merged_with_row_label_between():
+    head = Block(bbox=(0.1, 0.20, 0.9, 0.25), kind="table", route="table", lines=[])
+    label = block(0.1, 0.255, 0.4, ["営業活動によるキャッシュ・フロー"])
+    body = Block(bbox=(0.1, 0.28, 0.9, 0.60), kind="table", route="table", lines=[])
+    out = route.merge_tables([head, label, body])
+    assert len(out) == 1 and out[0].route == "table" and out[0].bbox == (0.1, 0.20, 0.9, 0.60)
+
+
+def test_tables_with_caption_between_stay_apart():
+    first = Block(bbox=(0.1, 0.20, 0.9, 0.25), kind="table", route="table", lines=[])
+    cap = block(0.3, 0.255, 0.7, ["表2 実験の結果"])
+    second = Block(bbox=(0.1, 0.28, 0.9, 0.60), kind="table", route="table", lines=[])
+    assert len(route.merge_tables([first, cap, second])) == 3
