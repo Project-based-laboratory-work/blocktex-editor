@@ -107,3 +107,55 @@ def test_fit_boxes_shrinks_text_blocks_to_their_lines_but_keeps_tables():
     table = Block("table", (0, 0, 500, 300), [Line((10, 20, 400, 40), "a")])
     fit_boxes([text, table])
     assert text.box == (10, 20, 400, 70) and table.box == (0, 0, 500, 300)
+
+
+def test_split_headings_cuts_a_numbered_row_out_of_a_paragraph():
+    from image_ai.pipeline import Block, Line, split_headings
+
+    lines = [Line((10, 10, 300, 20), "the dataset. The model predicts the result."),
+             Line((10, 30, 120, 40), "1.1 Related Work"),
+             Line((10, 50, 300, 60), "The result extracts each block.")]
+    out = split_headings([Block("paragraph", (10, 10, 300, 60), lines)])
+    assert [b.label for b in out] == ["paragraph", "heading", "paragraph"]
+    assert out[1].lines[0].text == "1.1 Related Work"
+    # 文の終わり方をしている行・長い行は見出しにしない
+    lines = [Line((10, 10, 300, 20), "1. The model predicts the result."), Line((10, 30, 300, 40), "next line")]
+    assert [b.label for b in split_headings([Block("list", (10, 10, 300, 40), lines)])] == ["list"]
+
+
+def test_fix_authors_turns_dates_without_digits_and_names_read_as_math_into_authors():
+    from image_ai.pipeline import Block, Line, fix_authors
+
+    blocks = [Block("date", (100, 200, 300, 220), [Line((100, 200, 300, 220), "Alice Smith")]),
+              Block("date", (100, 230, 300, 250), [Line((100, 230, 300, 250), "2026-01-04")]),
+              Block("math", (100, 260, 300, 280), [Line((100, 260, 300, 280), "Taro Yamada")]),
+              Block("math", (100, 900, 300, 920), [Line((100, 900, 300, 920), "Taro Yamada")])]
+    fix_authors(blocks, 1000)
+    assert [b.label for b in blocks] == ["author", "date", "author", "math"]
+
+
+def test_margin_others_keeps_long_body_lines_at_the_top_of_a_page_without_margins():
+    height, width = 1000, 1000
+    top_line = Block("paragraph", (40, 20, 960, 40), [Line((40, 20, 960, 40), "ページの上端から始まる本文の1行")])
+    number = Block("math", (480, 960, 520, 980), [Line((480, 960, 520, 980), "12")])
+    margin_others([top_line, number], height, width)
+    assert (top_line.label, number.label) == ("paragraph", "other")
+
+
+def test_code_line_turns_japanese_looking_symbols_back():
+    from image_ai.pipeline import code_line
+
+    assert code_line("#include 〈iostream〉") == "#include <iostream>"
+    assert code_line("#include ＜vector＞") == "#include <vector>"
+    assert code_line("川 テンプレートクラス；キーは string") == "// テンプレートクラス;キーは string"
+    assert code_line("    x = 1; 川ペアを保持") == "    x = 1; //ペアを保持"
+
+
+def test_empty_text_blocks_are_dropped():
+    from common.ir import Element
+    from image_ai.pipeline import has_content
+
+    assert not has_content(Element(kind="text", bbox=(0, 0, 1, 1), text="・", label="list"))
+    assert has_content(Element(kind="text", bbox=(0, 0, 1, 1), text="・ 項目", label="list"))
+    assert has_content(Element(kind="text", bbox=(0, 0, 1, 1), text="}", label="code"))
+    assert has_content(Element(kind="figure", bbox=(0, 0, 1, 1), label="figure"))

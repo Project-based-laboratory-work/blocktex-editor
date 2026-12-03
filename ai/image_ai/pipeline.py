@@ -27,6 +27,8 @@
 
 import argparse
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -50,6 +52,7 @@ CROP_PAD = 4  # 表・数式を切り抜くときの余白（画素）
 COLUMN_GUTTER = 0.02  # 段の境目（ページの真ん中）からこの割合までは、はみ出しても片方の段とみなす
 TWO_COLUMN_MIN = 2  # 左右それぞれの段にこの数以上のブロックがあれば2段組とみなす
 TOP_BAND, BOTTOM_BAND = 0.125, 0.90  # 中心がこれより上・下にある、本文より大きくない1行のブロックは other
+MARGIN_MAX_WIDTH = 0.5  # 帯の中でも、ページの幅のこの割合より長い行は本文（余白の無い切り抜きでは、本文がページの上端から始まる）
 MARGIN_LINE_HEIGHT = 1.3  # 帯の中でも、本文の行の高さのこの倍より高い（大きな文字の）ブロックは other にしない
 KEEP_LABELS = {"table", "figure"}  # 帯の中でも other にしないラベル
 MERGE_GAP = 0.8  # ブロックに入らなかった行どうしは、行の高さのこの倍までの縦のすき間ならつなぐ
@@ -59,6 +62,11 @@ LOOSE_LABELS = {"figure", "table", "math"}  # 四角を座標AIのままにす�
 INDENT_MIN, INDENT_MAX = 0.6, 3.0  # 段落の1行目の字下げとみなす、左端のずれ（行の高さに対する倍率）
 SHORT_END = 1.5  # 行の右端が、ブロックの右端から行の高さのこの倍より手前で終わっていたら「段落の最後の行」とみなす
 MARK_ZOOM = 2  # 帯の中の小さな文字（ページ番号）は、切り抜いてこの倍に拡大してから読む。そのままだと EasyOCR が見つけない
+HEADING_MAX_CHARS = 30  # これより長い行は、番号で始まっても見出しにしない（image_rule_based の NUMBERED_HEADING_MAX_CHARS と同じ）
+NAME_TOP = 0.35  # 数式と言われた英字の名前だけの行を著者に直すのは、ページの上からこの割合まで（タイトルの下）
+NAME_PATTERN = re.compile(r"[A-Z][A-Za-z.\-]+(\s+[A-Z][A-Za-z.\-]+){1,3}")  # 「Taro Yamada」のような英字の名前
+CODE_BRACKETS = str.maketrans({"〈": "<", "〉": ">", "《": "<<", "》": ">>"})  # 日本語のかっこと読まれたコードの山かっこ
+CODE_COMMENT = re.compile(r"(^|\s)川(?=\s|$|[^\x00-\x7f])")  # 「//」を「川」と読んだもの（行の頭か空白の後）
 RELATIONS = {"=", "<", ">", r"\leq", r"\geq", r"\neq", r"\approx", r"\equiv", r"\sim", r"\simeq", r"\propto"}
 
 Box = tuple[float, float, float, float]  # 画素
@@ -211,6 +219,52 @@ def split_paragraphs(blocks: list[Block]) -> list[Block]:
     return out
 
 
+def is_heading_row(text: str) -> bool:
+    """「1.1 Related Work」のような、番号で始まる短い1行（文の終わり方をしていない）"""
+    from image_rule_based.image_classifier import NUMBERED_HEADING_PATTERN, SENTENCE_END_PATTERN
+
+    text = text.strip()
+    return (len(text) <= HEADING_MAX_CHARS and NUMBERED_HEADING_PATTERN.match(text) is not None
+            and SENTENCE_END_PATTERN.search(text) is None)  # fmt: skip
+
+
+def split_headings(blocks: list[Block]) -> list[Block]:
+    """座標AIが段落・箇条書きにくっつけてしまった見出しを切り出す。ブロックの中の、番号で始まる短い行を
+    1つの見出しのブロックにし、その前後を元のラベルのブロックにする"""
+    out = []
+    for b in blocks:
+        rows = rows_of(b.lines)
+        if b.label not in ("paragraph", "list") or len(rows) < 2:
+            out.append(b)
+            continue
+        part: list[Line] = []
+        for row in rows:
+            if is_heading_row(" ".join(l.text for l in row)):
+                if part:
+                    out.append(Block(b.label, b.box, part))
+                out.append(Block("heading", b.box, list(row)))
+                part = []
+            else:
+                part += row
+        if part:
+            out.append(Block(b.label, b.box, part))
+    return out
+
+
+def fix_authors(blocks: list[Block], height: float) -> None:
+    """座標AIが著者を日付・数式と言ったものを直す。日付には必ず数字がある（「2026-01-04」「2026 年1 月14 日」）。
+    ページの上のほうの、英字の名前だけの1行の数式は著者"""
+    for b in blocks:
+        text = block_text(b.lines).strip()
+        if not text:
+            continue
+        if b.label == "date" and not any(ch.isdigit() for ch in text):
+            b.label = "author"
+        elif (b.label == "math" and len(rows_of(b.lines)) == 1 and b.box[3] < NAME_TOP * height
+              and NAME_PATTERN.fullmatch(text)):  # fmt: skip
+            b.label = "author"
+
+
 def fit_boxes(blocks: list[Block]) -> None:
     """文字のブロックの四角を、中の文字の行（OCRの枠）にぴったり合わせる。座標AIの四角は余白を含みやすい"""
     for b in blocks:
@@ -249,14 +303,16 @@ def margin_marks(gray: np.ndarray, blocks: list[Block]) -> list[Block]:
     return out
 
 
-def margin_others(blocks: list[Block], height: float) -> None:
-    """上端・下端の帯にある、本文より大きくない1行だけのブロックを other にする（ヘッダー・ページ番号）"""
+def margin_others(blocks: list[Block], height: float, width: float | None = None) -> None:
+    """上端・下端の帯にある、本文より大きくない短い1行だけのブロックを other にする（ヘッダー・ページ番号）"""
     rows = [row for b in blocks for row in rows_of(b.lines)]
     heights = [max(l.box[3] for l in row) - min(l.box[1] for l in row) for row in rows]
     body = float(np.median(heights)) if heights else None
     for b in blocks:
         cy = (b.box[1] + b.box[3]) / 2
         if b.label in KEEP_LABELS or not (cy < TOP_BAND * height or cy > BOTTOM_BAND * height):
+            continue
+        if width and b.lines and union_box(b.lines)[2] - union_box(b.lines)[0] > MARGIN_MAX_WIDTH * width:
             continue
         # 大きさは文字の行の高さで比べる（座標AIの四角は文字より高めに出ることがある）。行が無ければ四角の高さ
         size = max(l.box[3] for l in b.lines) - min(l.box[1] for l in b.lines) if b.lines else b.box[3] - b.box[1]
@@ -322,7 +378,21 @@ def code_text(lines: list[Line]) -> str:
     widths = [(l.box[2] - l.box[0]) / len(l.text) for row in rows for l in row if len(l.text) >= 3]
     char = float(np.median(widths)) if widths else 1.0
     left = min(row[0].box[0] for row in rows)
-    return "\n".join(" " * round((row[0].box[0] - left) / char) + " ".join(l.text for l in row) for row in rows)
+    return "\n".join(" " * round((row[0].box[0] - left) / char) + code_line(" ".join(l.text for l in row)) for row in rows)
+
+
+def code_line(text: str) -> str:
+    """コードの1行の、OCR が日本語の文字として読んだ記号を戻す。全角の英数字・記号は半角に（NFKC）、
+    山かっこ「〈〉」は「<>」に、行の頭か空白の後の「川」は「//」に。日本語のコメントの中身はそのまま"""
+    return CODE_COMMENT.sub(r"\1//", unicodedata.normalize("NFKC", text).translate(CODE_BRACKETS))
+
+
+def has_content(element: Element) -> bool:
+    """文字のブロックに、文字か数字が1つでもあるか。点「・」だけのような空のブロックは IR に入れない
+    （中身の無い箇条書きは、TeX で「missing \\item」のエラーになる）"""
+    if element.kind != "text" or element.label in ("math", "code"):
+        return True
+    return any(ch.isalnum() for ch in element.text or "")
 
 
 def reading_order(blocks: list[Block], width: float) -> list[Block]:
@@ -426,14 +496,16 @@ def predict(image_path: str, layout_checkpoint: str = LAYOUT_CHECKPOINT, table_c
     with Image.open(image_path) as opened:
         image = opened.convert("L")
     blocks, orphans = assign_lines(detect_blocks(image_path, layout_checkpoint), read_lines(np.asarray(image)) if ocr else [])
-    blocks = split_paragraphs(blocks + orphan_blocks(orphans, image.height))
+    blocks = split_headings(split_paragraphs(blocks + orphan_blocks(orphans, image.height)))
+    fix_authors(blocks, image.height)
     fit_boxes(blocks)
-    margin_others(blocks, image.height)
+    margin_others(blocks, image.height, image.width)
     if ocr:
         blocks += margin_marks(np.asarray(image), blocks)
     body_stroke = page_body_stroke(blocks, image)
     elements = [to_element(b, image, table_checkpoint, math_checkpoint, ocr, deco_checkpoint, body_stroke)
                 for b in reading_order(blocks, image.width)]  # fmt: skip
+    elements = [e for e in elements if has_content(e)]
     page = Page(page=1, width=image.width, height=image.height, unit="px", elements=elements)
     return IRDocument(source=os.path.basename(image_path), extractor="image_ai", structurer="image_ai", pages=[page])
 
