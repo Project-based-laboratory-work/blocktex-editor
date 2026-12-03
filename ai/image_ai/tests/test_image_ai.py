@@ -140,3 +140,22 @@ def test_margin_others_keeps_long_body_lines_at_the_top_of_a_page_without_margin
     number = Block("math", (480, 960, 520, 980), [Line((480, 960, 520, 980), "12")])
     margin_others([top_line, number], height, width)
     assert (top_line.label, number.label) == ("paragraph", "other")
+
+
+def test_code_line_turns_japanese_looking_symbols_back():
+    from image_ai.pipeline import code_line
+
+    assert code_line("#include 〈iostream〉") == "#include <iostream>"
+    assert code_line("#include ＜vector＞") == "#include <vector>"
+    assert code_line("川 テンプレートクラス；キーは string") == "// テンプレートクラス;キーは string"
+    assert code_line("    x = 1; 川ペアを保持") == "    x = 1; //ペアを保持"
+
+
+def test_empty_text_blocks_are_dropped():
+    from common.ir import Element
+    from image_ai.pipeline import has_content
+
+    assert not has_content(Element(kind="text", bbox=(0, 0, 1, 1), text="・", label="list"))
+    assert has_content(Element(kind="text", bbox=(0, 0, 1, 1), text="・ 項目", label="list"))
+    assert has_content(Element(kind="text", bbox=(0, 0, 1, 1), text="}", label="code"))
+    assert has_content(Element(kind="figure", bbox=(0, 0, 1, 1), label="figure"))

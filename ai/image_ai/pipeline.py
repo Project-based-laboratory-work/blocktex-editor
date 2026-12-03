@@ -28,6 +28,7 @@
 import argparse
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -64,6 +65,8 @@ MARK_ZOOM = 2  # 帯の中の小さな文字（ページ番号）は、切り抜
 HEADING_MAX_CHARS = 30  # これより長い行は、番号で始まっても見出しにしない（image_rule_based の NUMBERED_HEADING_MAX_CHARS と同じ）
 NAME_TOP = 0.35  # 数式と言われた英字の名前だけの行を著者に直すのは、ページの上からこの割合まで（タイトルの下）
 NAME_PATTERN = re.compile(r"[A-Z][A-Za-z.\-]+(\s+[A-Z][A-Za-z.\-]+){1,3}")  # 「Taro Yamada」のような英字の名前
+CODE_BRACKETS = str.maketrans({"〈": "<", "〉": ">", "《": "<<", "》": ">>"})  # 日本語のかっこと読まれたコードの山かっこ
+CODE_COMMENT = re.compile(r"(^|\s)川(?=\s|$|[^\x00-\x7f])")  # 「//」を「川」と読んだもの（行の頭か空白の後）
 RELATIONS = {"=", "<", ">", r"\leq", r"\geq", r"\neq", r"\approx", r"\equiv", r"\sim", r"\simeq", r"\propto"}
 
 Box = tuple[float, float, float, float]  # 画素
@@ -375,7 +378,21 @@ def code_text(lines: list[Line]) -> str:
     widths = [(l.box[2] - l.box[0]) / len(l.text) for row in rows for l in row if len(l.text) >= 3]
     char = float(np.median(widths)) if widths else 1.0
     left = min(row[0].box[0] for row in rows)
-    return "\n".join(" " * round((row[0].box[0] - left) / char) + " ".join(l.text for l in row) for row in rows)
+    return "\n".join(" " * round((row[0].box[0] - left) / char) + code_line(" ".join(l.text for l in row)) for row in rows)
+
+
+def code_line(text: str) -> str:
+    """コードの1行の、OCR が日本語の文字として読んだ記号を戻す。全角の英数字・記号は半角に（NFKC）、
+    山かっこ「〈〉」は「<>」に、行の頭か空白の後の「川」は「//」に。日本語のコメントの中身はそのまま"""
+    return CODE_COMMENT.sub(r"\1//", unicodedata.normalize("NFKC", text).translate(CODE_BRACKETS))
+
+
+def has_content(element: Element) -> bool:
+    """文字のブロックに、文字か数字が1つでもあるか。点「・」だけのような空のブロックは IR に入れない
+    （中身の無い箇条書きは、TeX で「missing \\item」のエラーになる）"""
+    if element.kind != "text" or element.label in ("math", "code"):
+        return True
+    return any(ch.isalnum() for ch in element.text or "")
 
 
 def reading_order(blocks: list[Block], width: float) -> list[Block]:
@@ -488,6 +505,7 @@ def predict(image_path: str, layout_checkpoint: str = LAYOUT_CHECKPOINT, table_c
     body_stroke = page_body_stroke(blocks, image)
     elements = [to_element(b, image, table_checkpoint, math_checkpoint, ocr, deco_checkpoint, body_stroke)
                 for b in reading_order(blocks, image.width)]  # fmt: skip
+    elements = [e for e in elements if has_content(e)]
     page = Page(page=1, width=image.width, height=image.height, unit="px", elements=elements)
     return IRDocument(source=os.path.basename(image_path), extractor="image_ai", structurer="image_ai", pages=[page])
 
