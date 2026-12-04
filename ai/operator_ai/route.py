@@ -34,6 +34,11 @@ CODE_PATTERN = re.compile(
     r"(\breturn\b|\bif\b|\bfor\b|\bwhile\b|\bclass\b|\bdef\b|\bint\b|\bchar\b|\bvoid\b|\bimport\b|\bprint|\bmain\b"
     r"|\bself\b|\bnp\.|\bmov|\bpush|\bpop|\badd[ql]?\b|\bcmp|\bjmp\b|%r|\$ ?\.?/|\bgcc\b|[;{}]|==|!=|\+=|->|^\w+:$)"
 )
+# 問題の番号（「(1)」「(6)」）で始まる行は、数式の行とみなしてコードらしい行に数えない
+# （OCR が「=」を「==」「!=」と読み違え、コードの書き方に当たってしまう）
+PROBLEM_NUMBER = re.compile(r"^\s*[(（]\d{1,2}[)）]")
+# 中身の短い {…}（集合の {x_k}・{e} など）は、コードの { } として数えない（シェルの ${HOME} は除く）
+SET_BRACES = re.compile(r"(?<!\$)\{[^{};\s]{1,4}\}")
 CAPTION = re.compile(r"^\s*(表|図|Table|Fig\.?|Figure)\s*\d")
 NUMBER = re.compile(r"^[\d\s.,%+\-()]*$")
 NUMBER_TOKEN = re.compile(r"(?<![\w.])[-+]?\d+(\.\d+)?%?(?![\w.])")
@@ -79,6 +84,19 @@ HEADER_ONLY_TABLE_LINES = 3.0  # 罫線から見つけた表を墨の行まで�
 UNREAD_MATH_MIN_LINES = 0.6
 # 同じく幅の最小（行の高さの何倍か）。ページ番号（1〜3桁）を拾わないように
 UNREAD_MATH_MIN_WIDTH = 3.0
+# 図のすぐそばとみなす、図からの距離の最大（行の高さの何倍か）。グラフの目盛りの数字を数式にしないように
+FIGURE_MARGIN = 1.0
+# ページ番号・フッター：ページの下の端からこの割合の中にあり、ほかのどのブロックよりも下にある墨は数式にしない
+FOOTER_ZONE = 0.06
+# 表どうしをまとめる（決算短信のような、罫線から見つけた表が切れたもの）
+TABLE_OVERLAP = 0.5  # 小さいほうの面積のこの割合以上が重なる表は1つにする（大きな表の中の、数字の列の下の横線だけの細い表など）
+TABLE_EDGE_TOLERANCE = 0.03  # 上下に並ぶ表の左右の端がそろっているとみなすずれの最大（ページの幅に対する割合）
+HEADER_BAND_LINES = 4.0  # 見出しの帯とみなす表の高さの最大（行の何行分か）
+HEADER_BAND_GAP = 5.0  # 見出しの帯と本体の間のすき間の最大（行の高さの何倍か）
+TABLE_TAIL_GAP = 1.5  # 表のすぐ下に続く行とみなす、上の行とのすき間の最大（行の高さの何倍か）
+TABLE_TAIL_PAD = 0.5  # 取り込んだ最後の行の下に足す余白（行の高さの何倍か。OCR の行の箱は字の下の端まで届かないことがある）
+# 表の行の値（「1, 053, 806」「△28,310」「A841」「ー」）。OCR は △ を A・人 と読むことがある
+TABLE_VALUE = re.compile(r"([△▲A人]?\d{1,3}(, ?\d{3})+|[△▲A人]?\d+(\.\d+)?|[ー－—―-])$")
 
 
 def features(block: Block) -> dict:
@@ -91,8 +109,13 @@ def features(block: Block) -> dict:
         "japanese": len(JAPANESE.findall(text)) / n,
         "symbols": sum(c.isascii() and not c.isalnum() for c in text) / n,
         "confidence": statistics.mean(confs) if confs else None,
-        "code_lines": sum(bool(CODE_PATTERN.search(ln)) for ln in lines) / max(1, len(lines)),
+        "code_lines": sum(map(is_code_line, lines)) / max(1, len(lines)),
     }
+
+
+def is_code_line(text: str) -> bool:
+    """コードらしい行か。問題の番号で始まる行と、集合の {…} だけが当たる行は数えない（数式の行）"""
+    return not PROBLEM_NUMBER.match(text) and bool(CODE_PATTERN.search(SET_BRACES.sub("", text)))
 
 
 def column_of(block: Block, blocks: list[Block]) -> tuple[float, float]:
@@ -125,12 +148,38 @@ def is_display(block: Block, blocks: list[Block]) -> bool:
     return is_alone(block, blocks, left, right)
 
 
+def _is_wide_number(word: str) -> bool:
+    """2桁以上の整数か、小数・%。「01」「0001」のような0で始まる整数は、行列の 0・1 を OCR がつなげて読んだものとみなす"""
+    digits = word.strip("+-()")
+    return "." in digits or digits.endswith("%") or (len(digits) >= 2 and not digits.startswith("0"))
+
+
+def _is_number_row(text: str) -> bool:
+    """表の行らしいか：空白で区切られた数字が2つ以上あり、その半分以上が2桁以上か小数・%。
+    1桁の整数が多い行（「1 2 3」「2 2 2」「1 0 0 1」）は、分数の分子・分母、積分の上下の端、行列の成分を
+    OCR が1行に読んだものとみなす"""
+    numbers = [w for w in text.split() if NUMBER_TOKEN.fullmatch(w)]
+    return len(numbers) >= 2 and sum(map(_is_wide_number, numbers)) * 2 >= len(numbers)
+
+
 def is_number_table(block: Block) -> bool:
     """罫線の無い表：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占める。
-    数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）"""
+    数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）。
+    1桁の整数が多い行は数えない（_is_number_row）"""
     lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
-    rows = sum(sum(bool(NUMBER_TOKEN.fullmatch(w)) for w in ln.split()) >= 2 for ln in lines)
+    rows = sum(_is_number_row(ln) for ln in lines)
     return rows >= TABLE_MIN_NUMBER_ROWS and rows * 2 >= len(lines)
+
+
+def is_digit_array(block: Block) -> bool:
+    """行列の成分・分数の並びらしいか：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占め、
+    その数字の半分より多くが1桁の整数（is_number_table の表とは逆）"""
+    lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
+    rows = [[w for w in ln.split() if NUMBER_TOKEN.fullmatch(w)] for ln in lines]
+    rows = [r for r in rows if len(r) >= 2]
+    numbers = [w for r in rows for w in r]
+    return (len(rows) >= TABLE_MIN_NUMBER_ROWS and len(rows) * 2 >= len(lines)
+            and sum(map(_is_wide_number, numbers)) * 2 < len(numbers))
 
 
 def route_of(block: Block, blocks: list[Block]) -> str:
@@ -138,6 +187,8 @@ def route_of(block: Block, blocks: list[Block]) -> str:
     if is_number_table(block):
         return "table"
     f = features(block)
+    if f["japanese"] < MAX_JAPANESE and is_digit_array(block):
+        return "math"
     if not f["text"] or NUMBER.match(f["text"]) or CAPTION.match(block.text or ""):
         return "text"
     centered = is_display(block, blocks)
@@ -240,8 +291,16 @@ def _free_ink(blocks: list[Block], image, dilate: tuple[int, int]):
     return [(x / width, y / height, (x + w) / width, (y + h) / height) for x, y, w, h, _ in stats[1:n]]
 
 
+def near_figure(box: Bbox, blocks: list[Block], line: float) -> bool:
+    """図に重なるか、図から FIGURE_MARGIN 行分以内にあるか（グラフの目盛りの数字・軸の名前は図の外側すぐそばにある）"""
+    m = FIGURE_MARGIN * line
+    return any(b.route == "figure" and box[0] < b.bbox[2] + m and box[2] > b.bbox[0] - m
+               and box[1] < b.bbox[3] + m and box[3] > b.bbox[1] - m for b in blocks)
+
+
 def find_unread_math(blocks: list[Block], image) -> list[Block]:
-    """OCR が何も読まなかった、別行立ての墨のかたまりを、文字の無い数式のブロックにして読み順に入れる"""
+    """OCR が何も読まなかった、別行立ての墨のかたまりを、文字の無い数式のブロックにして読み順に入れる。
+    図の中・図のすぐそばのかたまり（グラフの目盛りの数字など）は数式にしない"""
     from operator_ai.layout import reading_order
 
     height, width = image.shape[:2]
@@ -254,6 +313,10 @@ def find_unread_math(blocks: list[Block], image) -> list[Block]:
             continue  # 小さなかたまり（ページ番号など）は数式にしない
         if x0 <= 0.005 or y0 <= 0.005 or x1 >= 0.995 or y1 >= 0.995:
             continue  # 画面の端（ビューアの縁など）
+        if near_figure((x0, y0, x1, y1), blocks, line):
+            continue  # グラフの目盛りの数字・軸の名前
+        if y0 >= 1 - FOOTER_ZONE and all(y0 >= b.bbox[3] for b in blocks):
+            continue  # ページ番号（「— 12 —」）・フッター
         candidate = Block(bbox=(round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)), kind="text", route="math", lines=[])
         if is_display(candidate, blocks):
             found.append(candidate)
@@ -385,6 +448,74 @@ def find_captioned_tables(blocks: list[Block], image) -> list[Block]:
     return blocks
 
 
+def _with_table(blocks: list[Block], old: list[Block], box: Bbox) -> list[Block]:
+    """old の表を消し、box の中に真ん中がある文字の行をまわりのブロックから抜き出して、1つの表にして読み順に入れる"""
+    from operator_ai.layout import reading_order, sort_lines
+
+    old_lines = [ln for b in old for ln in b.lines or []]
+    rest = [b for b in blocks if not any(b is o for o in old)]
+    rest, taken = _carve(rest, box)
+    box = tuple(round(v, 5) for v in box)
+    return reading_order(rest, [Block(bbox=box, kind="table", route="table", lines=sort_lines(old_lines + taken))])
+
+
+def join_tables(blocks: list[Block]) -> list[Block]:
+    """罫線から見つけた表が切れたものを1つにする（決算短信の財務表など）。
+    1. 重なる表：小さいほうの TABLE_OVERLAP 以上が重なる表は1つにする（数字の列の下の短い横線だけの、中身の無い細い表は消える）
+    2. 見出しの帯と本体：左右の端がそろい、上の表が低く（HEADER_BAND_LINES 行分以下）、間が近い（HEADER_BAND_GAP 行分以内）なら
+       1つにし、間に挟まった文字の行（区分の見出し・「四半期純利益」の行）も取り込む。間にキャプション（「表2」）があればつながない
+    3. すぐ下に続く行：表の下の、行の間が詰まった（TABLE_TAIL_GAP 行分以内）、左に項目名・右端の値が表の右端にそろう行を取り込む
+       （罫線から見つけた表は最後の横線で終わるが、その下に合計の行が続く）"""
+    line = _line_height(blocks)
+    changed = True
+    while changed:
+        changed = False
+        tables = [b for b in blocks if b.route == "table"]
+        for i, a in enumerate(tables):
+            for b in tables[i + 1:]:
+                upper, lower = (a, b) if a.bbox[1] <= b.bbox[1] else (b, a)
+                gap = lower.bbox[1] - upper.bbox[3]
+                aligned = (abs(upper.bbox[0] - lower.bbox[0]) <= TABLE_EDGE_TOLERANCE
+                           and abs(upper.bbox[2] - lower.bbox[2]) <= TABLE_EDGE_TOLERANCE)
+                band = (aligned and upper.bbox[3] - upper.bbox[1] <= HEADER_BAND_LINES * line
+                        and -line <= gap <= HEADER_BAND_GAP * line)
+                if band and _caption_between(blocks, upper, lower):
+                    band = False
+                if _overlap_share(a.bbox, b.bbox) >= TABLE_OVERLAP or band:
+                    blocks = _with_table(blocks, [a, b], _union_box([a.bbox, b.bbox]))
+                    changed = True
+                    break
+            if changed:
+                break
+    for table in [b for b in blocks if b.route == "table"]:
+        x0, y0, x1, y1 = table.bbox
+        below = sorted((ln for b in blocks if b.route == "text" for ln in b.lines or [] if ln.bbox[1] >= y1 - line / 2),
+                       key=lambda ln: ln.bbox[1])
+        bottom, limit = y1, 1.0
+        for ln in below:
+            if ln.bbox[1] - bottom > TABLE_TAIL_GAP * line:
+                limit = ln.bbox[1]
+                break
+            text = ln.text.strip()
+            is_row = (ln.bbox[0] >= x0 - TABLE_EDGE_TOLERANCE and ln.bbox[0] < (x0 + x1) / 2
+                      and abs(ln.bbox[2] - x1) <= TABLE_EDGE_TOLERANCE and bool(TABLE_VALUE.search(text))
+                      and not text[0].isdigit())
+            if not is_row:
+                limit = ln.bbox[1]
+                break
+            bottom = max(bottom, ln.bbox[3])
+        if bottom > y1:
+            bottom = min(bottom + TABLE_TAIL_PAD * line, limit)  # 次の行（取り込まない行）にはかからない
+            blocks = _with_table(blocks, [table], (x0, y0, x1, bottom))
+    return blocks
+
+
+def _caption_between(blocks: list[Block], upper: Block, lower: Block) -> bool:
+    """2つの表の間の文字の行に、表のキャプション（「表2」）があるか"""
+    return any(upper.bbox[3] <= (ln.bbox[1] + ln.bbox[3]) / 2 <= lower.bbox[1] and TABLE_CAPTION.match(ln.text)
+               for b in blocks if b.route == "text" for ln in b.lines or [])
+
+
 def _overlap_share(a: Bbox, b: Bbox) -> float:
     """a と b の重なりの、小さいほうの面積に対する割合"""
     w = min(a[2], b[2]) - max(a[0], b[0])
@@ -479,8 +610,8 @@ def assign_routes(blocks: list[Block], image=None) -> list[Block]:
     merged = merge_fragments(routed)
     if image is None:
         return merged
-    # 罫線の無い表をキャプションから探してから、読めなかった数式を足し、読めた数式の切れ端ともう一度まとめる
-    merged = find_captioned_tables(merged, image)
+    # 罫線の無い表をキャプションから探し、切れた表をまとめてから、読めなかった数式を足し、読めた数式の切れ端ともう一度まとめる
+    merged = join_tables(find_captioned_tables(merged, image))
     return expand_math(merge_fragments(find_unread_math(merged, image)), image)
 
 

@@ -80,6 +80,116 @@ def test_aligned_horizontal_rules_with_text_between_are_table():
     assert found[0].bbox[1] == 100 and found[0].bbox[3] == 302
 
 
+def test_fraction_bars_with_body_text_between_are_not_table():
+    # 左右の端がそろった分数の線が2本あり、間の本文の行が線からはみ出す → 表にしない
+    image = blank()
+    image[100:102, 100:220] = 0
+    image[400:402, 100:220] = 0
+    text(image, 80, 240, 700, 260)
+    assert regions(image, [(80, 240, 700, 260)]) == []
+
+
+def test_two_rules_around_code_are_code():
+    # 上下の2本の罫線で挟んだコード（行番号付きの lstlisting）→ コード
+    image = blank()
+    image[100:102, 100:600] = 0
+    image[300:302, 100:600] = 0
+    boxes = [(110, 120 + 40 * k, 500, 140 + 40 * k) for k in range(4)]
+    for b in boxes:
+        text(image, *b)
+    texts = ["1 int x = 0;", "2 for (int i = 0; i < n; i++) {", "3     x += i;", "4 }"]
+    ink = layout.ink_mask(image)
+    found = layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, texts)
+    assert [r.kind for r in found] == ["code"]
+    # 文字が表らしければ、今までどおり表
+    found = layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, ["名前 値", "幅 12", "高さ 34", "計 46"])
+    assert [r.kind for r in found] == ["table"]
+
+
+def test_several_ruled_code_blocks_are_separate_code():
+    # 上下の罫線で挟んだコードが見出しをはさんで2つ並ぶ → 表1つではなく、コード2つ（見出しはどちらにも入れない）
+    image = blank()
+    for y in (100, 220, 300, 420):
+        image[y:y + 2, 100:600] = 0
+    boxes = [(110, 130, 500, 150), (110, 170, 500, 190), (110, 250, 300, 270), (110, 330, 500, 350), (110, 370, 500, 390)]
+    for b in boxes:
+        text(image, *b)
+    texts = ["int x = 0;", "return x;", "3.2 変更点", "for (i = 0; i < n; i++) {", "}"]
+    ink = layout.ink_mask(image)
+    found = layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, texts)
+    assert [r.kind for r in found] == ["code", "code"]
+    assert [(r.bbox[1], r.bbox[3]) for r in found] == [(100, 222), (300, 422)]
+
+
+def test_fraction_bar_with_one_body_line_passing_is_not_table():
+    # 線の間は空白が多いが、本文の行が1つ線の端をまたいで続く → 表にしない
+    image = blank()
+    image[100:102, 100:220] = 0
+    image[700:702, 100:220] = 0
+    text(image, 110, 380, 700, 400)
+    assert regions(image, [(110, 380, 700, 400)]) == []
+
+
+def test_gray_filled_chart_is_figure():
+    # 目盛りの横線が入った、灰色の地のグラフ → 図
+    image = blank()
+    image[300:600, 150:550] = 210
+    rect(image, 150, 300, 550, 600)
+    for y in (375, 450, 525):
+        image[y, 150:550] = 0
+    page = Page(page=1, width=W, height=H, unit="px", elements=[])
+    assert [b.route for b in layout.analyze(image, page, page)] == ["figure"]
+
+
+def test_refine_table_with_ocaml_code_is_code():
+    # 罫線で囲んだ範囲の中身が OCaml のコード → コード（route.py の CODE_PATTERN には無い書き方）
+    image = blank()
+    box = (100.0, 100.0, 600.0, 300.0)
+    lines = [(110, 120, 500, 140), (110, 160, 500, 180), (110, 200, 500, 220)]
+    texts = ["let rec power n =", "match k with", "| k -> m * power m (k-1)"]
+    assert layout.refine(layout.Region(box, "table"), image, lines, texts, 20.0).kind == "code"
+    # 日本語の入った表はコードにしない
+    texts = ["int canvas_width キャンバスの横幅", "double radius 半径", "int levels 目盛段数"]
+    assert layout.refine(layout.Region(box, "table"), image, lines, texts, 20.0).kind == "table"
+
+
+def test_refine_colorful_chart_is_figure():
+    image = blank()
+    image[150:350, 200:400] = (120, 40, 90)  # 円グラフの色の付いたところ
+    assert layout.refine(layout.Region((100.0, 100.0, 600.0, 400.0), "table"), image, [], [], 20.0).kind == "figure"
+
+
+def test_refine_small_math_grid_is_dropped():
+    # 1〜2行ぶんの高さで中身が数式らしい格子（行列のかっこ・「[ ]」の縦線）→ 表にしない
+    image = blank()
+    small = (100.0, 100.0, 600.0, 140.0)
+    line = [(110, 105, 590, 135)]
+    assert layout.refine(layout.Region(small, "table"), image, line, ["∫ 1/(x^2+4) dx = [ 1/2 Tan^-1 x/2 ]"], 20.0) is None
+    # 数字だけなら表のまま。背の高い表も表のまま
+    assert layout.refine(layout.Region(small, "table"), image, line, ["12.5 34.0 56.1"], 20.0).kind == "table"
+    tall = (100.0, 100.0, 600.0, 300.0)
+    assert layout.refine(layout.Region(tall, "table"), image, line, ["∫ 1/(x^2+4) dx = [ x ]"], 20.0).kind == "table"
+
+
+def test_dark_filled_box_on_white_page_is_figure():
+    # 白い地に貼ったターミナルの画像（黒い四角に白い文字）→ 図。中の線は表にしない
+    image = blank()
+    rect(image, 100, 300, 500, 420, fill=True)
+    for y in (320, 350, 380):
+        image[y:y + 12, 120:200] = 255
+        image[y:y + 12, 260:400] = 255
+    assert layout.find_dark_regions(image, 20.0) == [(100.0, 300.0, 500.0, 420.0)]
+    page = Page(page=1, width=W, height=H, unit="px", elements=[])
+    assert [b.route for b in layout.analyze(image, page, page)] == ["figure"]
+
+
+def test_dark_band_at_edge_or_dark_page_is_not_figure():
+    image = blank()
+    rect(image, 0, 0, 150, H, fill=True)  # ビューアの暗い背景（端に触れる）
+    assert layout.find_dark_regions(image, 20.0) == []
+    assert layout.find_dark_regions(np.zeros((H, W, 3), np.uint8), 20.0) == []  # ダークモード
+
+
 def test_single_rule_or_rules_without_text_between_are_not_table():
     image = blank()
     image[100:102, 100:600] = 0  # 区切り線1本
@@ -159,3 +269,24 @@ def test_dark_page_is_inverted_before_finding_rules():
     image[100:400, 100] = 230
     image[100:400, 499] = 230
     assert [r.kind for r in regions(image)] == ["figure"]
+
+
+def test_ruled_code_with_line_numbers_outside_the_rules_is_code():
+    # 行番号が罫線の左端より外に出ている、上下の罫線で挟んだコード → 切らずにコード（行番号の列も入れる）
+    image = blank()
+    image[100:102, 100:600] = 0
+    image[300:302, 100:600] = 0
+    boxes = [(110, 120 + 40 * k, 500, 140 + 40 * k) for k in range(4)]
+    for b in boxes:
+        text(image, *b)
+    for k in range(4):
+        text(image, 88, 122 + 40 * k, 96, 138 + 40 * k)  # 行番号
+    texts = ["int x = 0;", "for (int i = 0; i < n; i++) {", "    x += i;", "}"]
+    ink = layout.ink_mask(image)
+    found = layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, texts)
+    assert [r.kind for r in found] == ["code"]
+    assert found[0].bbox[0] < 88
+    # 左の外の墨が広く続く（本文）なら、今までどおり切る
+    text(image, 20, 202, 94, 218)
+    ink = layout.ink_mask(image)
+    assert layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, texts) == []
