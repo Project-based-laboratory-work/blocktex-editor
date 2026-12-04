@@ -46,7 +46,7 @@
 - 1画像 ＝ 1ページ。`extractor="operator"`・`structurer="operator"`、`params` に ① が選んだ設定（`"ocr": "tesseract:invert"` など）を残す
 - `elements` は読み順
 - 後ろはこれまでと同じ：`common/blocks.py` でエディタ用JSONにし、`common/figures.py` で図を切り抜く
-- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（モデルは包む側で1回だけ読み込む）。エディタ・評価の登録簿からは `predict(画像)` を呼び、使うモデルは `load_models` が名前から揃える（今つないでいるのは文字のモデル `text="chihiro"` と表のモデル `table="paddle"`。数式はまだ）
+- 書くのは [assemble.py](assemble.py) の `build_ir(plan, Models(...))`。`Models` に渡したモデルだけ呼び、渡さなかったモデルのブロックは下の表の右の列のとおりに書く（モデルが揃う前でも IR は作れる）。表のモデルは `read_table(切り抜き, bbox) -> Element` の形に包んで渡す（モデルは包む側で1回だけ読み込む）。エディタ・評価の登録簿からは `predict(画像)` を呼び、使うモデルは `load_models` が名前から揃える（今つないでいるのは文字のモデル `text="chihiro"`、表のモデル `table="paddle"`、数式のモデル `math="paddle"`）
 
 | route | IR に書くもの | モデルを呼ばなかった・失敗したとき |
 |---|---|---|
@@ -197,9 +197,9 @@ element = table.element(crop, bbox=block.bbox)   # -> Element（kind="table"、l
 - PaddleOCR が入っていない・読み込めないときは、表のモデルを呼ばずにページを読み、理由を IR の `params["errors"]` に残す
 - 試験用の表 500 個で image_table（表AI ＋ EasyOCR）と比べ、形は同じ（0.990）、セルの文字 0.797 → 0.991、揃え 0.898 → 0.911 だったので paddle_table にした（[paddle_table の README](../paddle_table/README.md)）
 
-## 数式のモデル（natsuko、PaddleOCR。作っている途中）
+## 数式のモデル（natsuko、PaddleOCR）
 
-PaddleOCR の数式の認識（`FormulaRecognitionPipeline`）を使い、次の形の関数にする。
+[paddle_math](../paddle_math/README.md) の `PaddleMath` を呼ぶ（PaddleOCR の数式の認識）。次の形の関数にする。
 
 ```python
 latex = read_math(crop)  # -> str | None
@@ -208,6 +208,8 @@ latex = read_math(crop)  # -> str | None
 - `crop`：オペレータが数式の `bbox` で切り抜いた画像（PIL）。ブロック1つが数式1つ（ディスプレイ数式）
 - 返すもの：LaTeX の文字列（`$` は含めない）。読めなかったら `None`
 - モデルは最初に1回だけ読み込む（表のモデルと同じく `load_models` から）
+- [assemble.py](assemble.py) の `paddle_math_reader` が包み、`load_models(math="paddle")` が1回だけ読み込む。`predict(画像, math="none")` にすると数式のモデルを呼ばない（数式は `tex` なし）
+- PaddleOCR が入っていない・読み込めないときは、数式のモデルを呼ばずにページを読み、理由を IR の `params["errors"]` に残す
 - 文中の数式（文字のブロックの中の数式、IR の `Run.tex`）はこの設計では扱わない
 
 ## 表・数式のモデルの呼び方（ikumi、[table_math.py](table_math.py)、2026-12-03）

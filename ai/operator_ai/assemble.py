@@ -4,9 +4,10 @@
     python -m operator_ai.assemble 画像 [--out 出力.ir.json] [--ocr tesseract:invert]   # 1枚をラベル付きIRにする
     python -m operator_ai.assemble --eval val    # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
     python -m operator_ai.assemble --eval val --table paddle   # 表のモデルをつないで、表の中身を採点する
+    python -m operator_ai.assemble 画像 --math none             # 数式のモデルを呼ばない（数式は tex なし）
 
 評価の登録簿（evaluation/models.json）・エディタからは predict(画像) を呼ぶ
-（文字のモデルは既定で chihiro の text_model、表のモデルは既定で paddle_table）。
+（文字のモデルは既定で chihiro の text_model、表のモデルは既定で paddle_table、数式のモデルは既定で paddle_math）。
 
 流れ：① オペレータ（train.py のモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け
      → 文字だけ ① が選んだ OCR の行に入れ替える → 各モデルを呼んで IR を書く
@@ -37,7 +38,7 @@ class Models:
 
     read_text: ReadText | None = None  # 文字のモデル（chihiro。中で太字のモデルも呼ぶ）
     read_table: ReadTable | None = None  # 表のモデル（image_table.predict.table_element などを包んだもの）
-    read_math: ReadMath | None = None  # 数式のモデル（ikumi の math_ocr）
+    read_math: ReadMath | None = None  # 数式のモデル（paddle_math）
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +242,16 @@ def paddle_table_reader() -> ReadTable:
 
 TABLE_MODELS: dict[str, Callable[[], ReadTable] | None] = {"paddle": paddle_table_reader, "none": None}
 
+
+def paddle_math_reader() -> ReadMath:
+    """数式のモデル（paddle_math。PaddleOCR の数式の認識）。読み込みが重いので、load_models から1回だけ呼ぶ"""
+    from paddle_math.predict import PaddleMath
+
+    return PaddleMath().read
+
+
+MATH_MODELS: dict[str, Callable[[], ReadMath] | None] = {"paddle": paddle_math_reader, "none": None}
+
 _loaded: dict[str, Any] = {}  # 読み込んだモデル（名前 → モデル）。読み込めなかったときは理由の文字列
 
 
@@ -267,21 +278,24 @@ def _pick(kind: str, name: str, choices: dict[str, Callable[[], Any] | None], er
     return got
 
 
-def load_models(table: str = "paddle", text: str = "chihiro") -> tuple[Models, list[str]]:
+def load_models(table: str = "paddle", text: str = "chihiro", math: str = "paddle") -> tuple[Models, list[str]]:
     """名前からモデルを揃える（2回目からは読み込み済みを使う）。読み込めなかったモデルは呼ばず、理由を返す"""
     errors: list[str] = []
     read_text = _pick("text", text, TEXT_MODELS, errors)
     read_table = _pick("table", table, TABLE_MODELS, errors)
-    return Models(read_text=read_text, read_table=read_table), errors
+    read_math = _pick("math", math, MATH_MODELS, errors)
+    return Models(read_text=read_text, read_table=read_table, read_math=read_math), errors
 
 
-def predict(image_path: str, table: str = "paddle", ocr: str | None = None, text: str = "chihiro") -> IRDocument:
+def predict(image_path: str, table: str = "paddle", ocr: str | None = None, text: str = "chihiro",
+            math: str = "paddle") -> IRDocument:
     """画像1枚 → ラベル付きIR（1ページ）。text は文字のモデル（chihiro / none）、table は表のモデル（paddle / none）、
-    ocr を渡すと ① を飛ばす"""
-    models, errors = load_models(table, text)
+    math は数式のモデル（paddle / none）、ocr を渡すと ① を飛ばす"""
+    models, errors = load_models(table, text, math)
     doc = run(image_path, models, setting=ocr)
     doc.params["text"] = text
     doc.params["table"] = table
+    doc.params["math"] = math
     if errors:
         doc.params["errors"] = errors + doc.params.get("errors", [])
     return doc
@@ -471,6 +485,8 @@ def main() -> None:
                         help="表のモデル（省くと paddle）。--eval と一緒に使うと、表の中身を採点する")
     parser.add_argument("--text", choices=list(TEXT_MODELS), default="chihiro",
                         help="文字のモデル（省くと chihiro。none で呼ばない）")
+    parser.add_argument("--math", choices=list(MATH_MODELS), default="paddle",
+                        help="数式のモデル（省くと paddle。none で呼ばない）")
     args = parser.parse_args()
     if args.eval and args.table:
         result = evaluate_tables(args.eval, args.limit, args.table)
@@ -484,7 +500,7 @@ def main() -> None:
         return
     if not args.image:
         parser.error("画像か --eval を指定してください")
-    text = json.dumps(to_dict(predict(args.image, table=args.table or "paddle", ocr=args.ocr, text=args.text)), ensure_ascii=False, indent=2)
+    text = json.dumps(to_dict(predict(args.image, table=args.table or "paddle", ocr=args.ocr, text=args.text, math=args.math)), ensure_ascii=False, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     else:
