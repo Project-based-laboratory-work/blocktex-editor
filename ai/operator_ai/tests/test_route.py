@@ -182,3 +182,31 @@ def test_no_table_without_caption_or_columns():
     image, blocks = text_cells_table_page()
     image[240:360, 240:300] = 255  # 1列目を消すと1列だけになる
     assert [b.route for b in route.find_captioned_tables(blocks, image)] == ["text", "text", "text"]
+
+
+def test_rows_of_single_digits_inside_formula_are_not_table():
+    # 分数の分子・分母や積分の上下の端（1桁の数字）を OCR が1行に読んだもの
+    formula = block(0.15, 0.3, 0.6, ["1 1", "1 1", "0 Vz2十3| g(|上evs 2", "dr=| log(x+ Vx?+3|三log3"])
+    assert not route.is_number_table(formula)
+    assert not route.is_number_table(block(0.15, 0.3, 0.5, [") a?士4 0 2", "2 2 2"]))
+    # 2桁以上の数字や小数がある行は、これまでどおり表の行
+    assert route.is_number_table(block(0.3, 0.3, 0.7, ["29 MS 19", "54.1 44"]))
+
+
+def test_line_starting_with_problem_number_is_not_code():
+    # OCR が「=」を「==」「!=」と読み違えた数式の行
+    formula = block(0.1, 0.3, 0.6, ["(6)—1_a=[sin|= Sin~!=ーSin~+0=="], conf=0.5)
+    assert route.route_of(formula, page_with(formula)) != "code"
+    code = block(0.1, 0.3, 0.6, ["if (a == b) {", "return x;"])
+    assert route.route_of(code, page_with(code)) == "code"
+
+
+def test_unread_ink_beside_figure_is_not_math():
+    image = blank_page()
+    image[400:420, 340:460] = 0  # 段の真ん中の、OCR が読まなかった墨（グラフの目盛りの数字）
+    figure = Block(bbox=(0.58, 0.3, 0.8, 0.5), kind="figure", route="figure", lines=[])
+    blocks = [block(0.1, 0.10, 0.9, ["本研究では、画像の文書をレイアウトとして確認した。"]), figure,
+              block(0.1, 0.60, 0.9, ["次に、認識とモデルの画像の文書をレイアウトとして示す。"])]
+    assert not any(b.route == "math" for b in route.find_unread_math(blocks, image))
+    far = Block(bbox=(0.85, 0.3, 0.95, 0.5), kind="figure", route="figure", lines=[])  # 図が離れていれば数式のまま
+    assert any(b.route == "math" for b in route.find_unread_math([blocks[0], far, blocks[2]], image))

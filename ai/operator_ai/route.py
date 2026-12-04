@@ -34,6 +34,9 @@ CODE_PATTERN = re.compile(
     r"(\breturn\b|\bif\b|\bfor\b|\bwhile\b|\bclass\b|\bdef\b|\bint\b|\bchar\b|\bvoid\b|\bimport\b|\bprint|\bmain\b"
     r"|\bself\b|\bnp\.|\bmov|\bpush|\bpop|\badd[ql]?\b|\bcmp|\bjmp\b|%r|\$ ?\.?/|\bgcc\b|[;{}]|==|!=|\+=|->|^\w+:$)"
 )
+# 問題の番号（「(1)」「(6)」）で始まる行は、数式の行とみなしてコードらしい行に数えない
+# （OCR が「=」を「==」「!=」と読み違え、コードの書き方に当たってしまう）
+PROBLEM_NUMBER = re.compile(r"^\s*[(（]\d{1,2}[)）]")
 CAPTION = re.compile(r"^\s*(表|図|Table|Fig\.?|Figure)\s*\d")
 NUMBER = re.compile(r"^[\d\s.,%+\-()]*$")
 NUMBER_TOKEN = re.compile(r"(?<![\w.])[-+]?\d+(\.\d+)?%?(?![\w.])")
@@ -79,6 +82,8 @@ HEADER_ONLY_TABLE_LINES = 3.0  # 罫線から見つけた表を墨の行まで�
 UNREAD_MATH_MIN_LINES = 0.6
 # 同じく幅の最小（行の高さの何倍か）。ページ番号（1〜3桁）を拾わないように
 UNREAD_MATH_MIN_WIDTH = 3.0
+# 図のすぐそばとみなす、図からの距離の最大（行の高さの何倍か）。グラフの目盛りの数字を数式にしないように
+FIGURE_MARGIN = 1.0
 
 
 def features(block: Block) -> dict:
@@ -91,7 +96,8 @@ def features(block: Block) -> dict:
         "japanese": len(JAPANESE.findall(text)) / n,
         "symbols": sum(c.isascii() and not c.isalnum() for c in text) / n,
         "confidence": statistics.mean(confs) if confs else None,
-        "code_lines": sum(bool(CODE_PATTERN.search(ln)) for ln in lines) / max(1, len(lines)),
+        "code_lines": sum(bool(CODE_PATTERN.search(ln)) and not PROBLEM_NUMBER.match(ln) for ln in lines)
+                      / max(1, len(lines)),
     }
 
 
@@ -125,11 +131,19 @@ def is_display(block: Block, blocks: list[Block]) -> bool:
     return is_alone(block, blocks, left, right)
 
 
+def _is_number_row(text: str) -> bool:
+    """表の行らしいか：空白で区切られた数字が2つ以上あり、そのうち1つは2桁以上か小数・%。
+    1桁の整数だけの行（「1 2 3」「2 2 2」）は、数式の分数の分子・分母や積分の上下の端を OCR が1行に読んだものとみなす"""
+    numbers = [w for w in text.split() if NUMBER_TOKEN.fullmatch(w)]
+    return len(numbers) >= 2 and any(len(w.strip("+-%")) >= 2 for w in numbers)
+
+
 def is_number_table(block: Block) -> bool:
     """罫線の無い表：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占める。
-    数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）"""
+    数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）。
+    1桁の整数だけの行は数えない（_is_number_row）"""
     lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
-    rows = sum(sum(bool(NUMBER_TOKEN.fullmatch(w)) for w in ln.split()) >= 2 for ln in lines)
+    rows = sum(_is_number_row(ln) for ln in lines)
     return rows >= TABLE_MIN_NUMBER_ROWS and rows * 2 >= len(lines)
 
 
@@ -240,8 +254,16 @@ def _free_ink(blocks: list[Block], image, dilate: tuple[int, int]):
     return [(x / width, y / height, (x + w) / width, (y + h) / height) for x, y, w, h, _ in stats[1:n]]
 
 
+def near_figure(box: Bbox, blocks: list[Block], line: float) -> bool:
+    """図に重なるか、図から FIGURE_MARGIN 行分以内にあるか（グラフの目盛りの数字・軸の名前は図の外側すぐそばにある）"""
+    m = FIGURE_MARGIN * line
+    return any(b.route == "figure" and box[0] < b.bbox[2] + m and box[2] > b.bbox[0] - m
+               and box[1] < b.bbox[3] + m and box[3] > b.bbox[1] - m for b in blocks)
+
+
 def find_unread_math(blocks: list[Block], image) -> list[Block]:
-    """OCR が何も読まなかった、別行立ての墨のかたまりを、文字の無い数式のブロックにして読み順に入れる"""
+    """OCR が何も読まなかった、別行立ての墨のかたまりを、文字の無い数式のブロックにして読み順に入れる。
+    図の中・図のすぐそばのかたまり（グラフの目盛りの数字など）は数式にしない"""
     from operator_ai.layout import reading_order
 
     height, width = image.shape[:2]
@@ -254,6 +276,8 @@ def find_unread_math(blocks: list[Block], image) -> list[Block]:
             continue  # 小さなかたまり（ページ番号など）は数式にしない
         if x0 <= 0.005 or y0 <= 0.005 or x1 >= 0.995 or y1 >= 0.995:
             continue  # 画面の端（ビューアの縁など）
+        if near_figure((x0, y0, x1, y1), blocks, line):
+            continue  # グラフの目盛りの数字・軸の名前
         candidate = Block(bbox=(round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)), kind="text", route="math", lines=[])
         if is_display(candidate, blocks):
             found.append(candidate)
