@@ -60,7 +60,7 @@ results[0].lines[0].ratio   # 本文との比（1.2 以上で太字）
 | `MIN_HEIGHT_RATIO`（judge.py） | 0.5 | 文字の大きさが本文のこの倍より小さい行は測らない |
 | `UPSCALE_TO`・`MAX_UPSCALE`（stroke.py） | 48・6.0 | 小さい字を拡大する大きさ（画素）と最大の倍率 |
 | `CORE_FRACTION`（stroke.py） | 0.3 | ベースラインを探すとき、文字の胴とみなす列の画素の割合 |
-| `MIN_LINE_GAP`（lines.py） | 0.2 | 行の高さのこの倍より細い隙間では行を切らない |
+| `MIN_LINE_GAP`（lines.py） | 0.2 | 一番高い帯の高さのこの倍より細い隙間では行を切らない（中央値だと i・j の点の帯が基準を下げた。issue #86） |
 | `BODY_HEIGHT_TOLERANCE`（body.py） | 0.15 | 本文とみなす行の高さの幅 |
 | `MIN_BODY_LINES`（body.py） | 5 | 本文の行がこれに届かなければ本文なし |
 
