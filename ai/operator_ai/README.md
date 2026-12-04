@@ -1,8 +1,8 @@
 # operator_ai — 画像ごとにOCRの設定を選ぶオペレータAI
 
-**状態：進め方1〜3（採点表 `score_all.py`、分析 `analyze.py`）まで。val 全部（850枚）で採点・分析済み。学習版（進め方5、`train.py`）の1つ目ができた。** この README は、何を作るか・どう進めるか・誰が何を担当するかの共有用。
+**状態（2026-12-04）：① オペレータ（学習版 `train.py`）と ② オペレータ（`layout.py`・`route.py`・`assemble.py`）ができ、文字（chihiro の text_model）・表（paddle_table）・数式（paddle_math）のモデルを全部つないで、val で調整したあと test で1回だけ測った（下の「全部のモデルをつないだ結果」）。natsuko の担当分はこれで完成。** この README は、何を作るか・どう進めるか・誰が何を担当するかの共有用。
 
-> **2段のオペレータ（案、2026-12-02）**：このページ単位の設定選び（①）の後ろに、ブロックごとにモデル（文字・表・数式・図。太字は文字のモデルの中で呼ぶ）を決めて呼ぶ ② オペレータを足す。オペレータが返すのはラベル付きIRで、モデルの結果を IR に書くのはオペレータ。渡すもの・返すものは [DESIGN.md](DESIGN.md)、型は [pipeline.py](pipeline.py)。文字のモデルと太字のモデルの呼ぶ順は chihiro と合意した。ほかは chihiro・ikumi とはまだ合意していない。
+> **2段のオペレータ（2026-12-02 に案として始め、2026-12-04 にできた）**：このページ単位の設定選び（①）の後ろに、ブロックごとにモデル（文字・表・数式・図。太字は文字のモデルの中で呼ぶ）を決めて呼ぶ ② オペレータを足す。オペレータが返すのはラベル付きIRで、モデルの結果を IR に書くのはオペレータ。渡すもの・返すものは [DESIGN.md](DESIGN.md)、型は [pipeline.py](pipeline.py)。文字のモデルと太字のモデルの呼ぶ順は chihiro と合意した。表・数式は natsuko の PaddleOCR 版を呼ぶ（ikumi の `table_math.py` は呼ばない。どうするかは ikumi と相談する）。
 
 画像（スクリーンショット）を1枚受け取り、その画像に一番合う OCR の設定を1つ選ぶ。
 選ぶ候補は、Tesseract の psm・前処理（[tesseract_ocr/presets.py](../tesseract_ocr/presets.py)）と EasyOCR（[easyocr_ocr/presets.py](../easyocr_ocr/presets.py)）。
@@ -430,10 +430,11 @@ val（854枚）での結果（[results/val/analysis/route.md](results/val/analys
 python -m operator_ai.assemble 画像.png --out 画像.ir.json   # 1枚をラベル付きIRにする（OCR の設定は ① が選ぶ。--ocr tesseract:invert で決め打ちもできる）
 python -m operator_ai.assemble --eval val                     # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
 python -m operator_ai.assemble --eval val --table paddle      # 表のモデルをつないで、表の中身を採点する（CPU で約10分）
+python -m operator_ai.assemble --eval val --all               # 文字・表・数式のモデルを全部つないで採点する（CPU で約15分）
 python -m pytest operator_ai/tests/test_assemble.py
 ```
 
-**入口は `predict(画像のパス, table="paddle", ocr=None, text="chihiro") -> IRDocument`**（評価の登録簿 `evaluation/models.json` の `entry` に書く形。`image_ai.pipeline:predict` と同じ）。
+**入口は `predict(画像のパス, table="paddle", ocr=None, text="chihiro", math="paddle") -> IRDocument`**（評価の登録簿 `evaluation/models.json` の `entry` に書く形。`image_ai.pipeline:predict` と同じ）。
 重いモデルは最初の1回だけ読み込み、2回目からは使い回す（`load_models`）。文字のモデルは既定で chihiro の text_model（`operator_ai/text_model/`。PR #83 で移る前の `ai/text_model/` でも読む。`text="none"` で呼ばない）。表のモデルは既定で [paddle_table](../paddle_table/README.md)（`pip install -r paddle_table/requirements.txt` が要る）。数式のモデルは既定で [paddle_math](../paddle_math/README.md)（`pip install -r paddle_math/requirements.txt` が要る。`math="none"`・`--math none` で呼ばない）。
 PaddleOCR が入っていないときも止まらず、表は箱だけ書き、理由を `params["errors"]` に残す。`table="none"` で表のモデルを呼ばない。
 
@@ -476,6 +477,23 @@ PaddleOCR が入っていないときも止まらず、表は箱だけ書き、�
 - 行の数は、折り返しの無い表（正解の text のどの行も同じ数の語に分かれる表）だけで比べる。正解の text は見た目の行で区切るため、セルの中で折り返した表では、正しく1行にまとめても合わない
 - 本物の表の画像（10枚、`~/Documents/project experiment/sample/jptable`。他人の資料なのでリポジトリには入れない）でも動かした。表の行が多く罫線のはっきりした表（18〜28行）は行・列とも読めた。一方、**行の間に横線が無い表で、全部の行が1つのセルにまとまってしまうもの**（10枚中2〜3枚）と、**1つの表がレイアウト解析で縦に分かれて、1列の表がいくつもできるもの**（2枚）があった。本物のスクショでの調整（土曜）で直す
 
+### 全部のモデルをつないだ結果（val で調整、test で1回だけ、2026-12-04）
+
+`--eval val --all`・`--eval test --all`（[results/val/analysis/assemble_all.md](results/val/analysis/assemble_all.md)・[results/test/analysis/assemble_all.md](results/test/analysis/assemble_all.md)）。`predict` と同じく文字・表・数式のモデルを全部つなぎ、モデルを呼ばないときと並べた。OCR は score_all の保存を使い、① が選んだ OCR の行に入れ替えたもの。test は val での調整が全部終わってから1回だけ測った（この後の調整はしない）。
+
+| | f1 | miou | label_acc | level_acc | cer | 数式 math_ter | 表の文字の CER | ページ全体の CER |
+|---|---|---|---|---|---|---|---|---|
+| val（854枚）モデルを呼ばない | 0.733 | 0.839 | 0.956 | — | 0.126 | — | — | 0.146 |
+| val（854枚）全部つなぐ | 0.733 | 0.839 | 0.872 | 0.974 | 0.126 | 0.076 | 0.082（216個） | 0.146 |
+| **test（827枚）全部つなぐ** | **0.739** | **0.837** | **0.863** | **0.961** | **0.129** | **0.095** | **0.082（189個）** | **0.156** |
+
+- f1・miou・CER はモデルをつないでも変わらない（ブロックの箱と文字は ② オペレータまでで決まり、文字のモデルは行の文字を変えなかった）
+- label_acc が下がるのは、モデルを呼ばないときは code・math・table・figure のラベルしか付けず、文字のモデルが付ける見出し・段落などのラベルも数えるようになるため
+- 数式：数式と振り分けて正解の数式と対応したもの（val 521個・test 474個）全部に tex が入った。tex のトークン誤り率は val 0.076・test 0.095
+- 表：正解の表と対応した表の文字の CER は val・test とも 0.082。表のモデルの中で例外が出たのは val・test とも1つで、そのページも止まらずに読めた（表は箱だけ）
+- IR の決めごとに合わない要素は 0。保存した OCR を使ったときの1枚あたりの時間（モデルを呼ぶところ）は約1秒（CPU）
+- ラベルごと（test）：table 0.89・figure 0.96・code 0.81・math 0.77・title 0.86・heading 0.75・caption 0.71・paragraph 0.61・date 0.33・author 0.22。**list と other は一度も付かない**（文字のモデルがこの2つのラベルを返さない）。paragraph は正解より多く出て（2270 個に対して 3985 個）、precision が 0.48。文字のモデルの側の話なので chihiro に伝える
+
 ## 進め方
 
 いきなり学習させず、次の順に進める。各段階で動くものができるので、途中で止まっても結果を出せる。
@@ -495,7 +513,7 @@ PaddleOCR が入っていないときも止まらず、表は箱だけ書き、�
 
 | 担当 | 範囲 | 状態 |
 |---|---|---|
-| natsuko | オペレータAI全体のまとめ役。`image_dataset`（学習データ）、採点表・分析（進め方 1〜3）、学習版（5）、評価（6） | `image_dataset`・採点表（1）・分析と原因のメモ（2〜3）・特徴量・評価ツールは済み。最終テスト用の画像（test、seed 2）の作成と採点も済み（`results/test/`、ルールができるまで見ない）。学習版（5）は1つ目ができた（`train.py`、上の「学習版を作る」） |
+| natsuko | オペレータAI全体のまとめ役。`image_dataset`（学習データ）、採点表・分析（進め方 1〜3）、学習版（5）、評価（6）。② オペレータ（レイアウト解析・振り分け・IR を書く）、表のモデル（paddle_table）、数式のモデル（paddle_math） | 全部済み（2026-12-04）。① は test で1回だけ測った（上の「学習版を作る」）。② と全部のモデルをつないだものも test で1回だけ測った（上の「全部のモデルをつないだ結果」） |
 | chihiro | ルールベース。構造化器 `image_rule_based`（済み）と、ルール版オペレータ（進め方 4） | 4 はこれから。始め方は上の「ルール版を作る」 |
 
 - 進め方 3 の分析結果は、4（ルール版）の根拠にも、5（学習版）の材料にもなる。3 を先に共有すれば、ルール版と学習版の作業がかぶらない
@@ -576,6 +594,8 @@ ai/operator_ai/
   - 決め方の案（検討中）：val でいろいろな重みを試して（`evaluate --weights`）、test を開く前にメインの重みを1つ決めて書いておく。最終報告ではほかの重みの結果も並べる
   - 決めた重みは、ルール版・学習版の両方の評価に同じものを使う（案）
 - 目標の数字（例：ルール版で単独ベストを上回る、学習版で差の半分以上を埋める）
+- 文字のモデルが list・other のラベルを返さない（上の「全部のモデルをつないだ結果」）。返すようにするかは chihiro と相談する
+- ikumi の `table_math.py`（オペレータからは呼ばない）をどうするか。ikumi と相談する
 
 ## 変更の記録
 
@@ -583,6 +603,7 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
+| 2026-12-04 | `assemble.py` に、文字・表・数式のモデルを全部つないで採点する `--eval … --all`（`evaluate_all`）を足し、val（854枚）で測ったあと、test（827枚）で1回だけ測った。test で f1 0.739・ページ全体の CER 0.156・数式の tex のトークン誤り率 0.095・表の文字の CER 0.082・見出しのレベル 0.961。モデルのエラーは表で1つだけで、ページは止まらない。文字のモデルが list・other のラベルを返さないことが分かった（chihiro に伝える）。natsuko の担当分（① ② オペレータ、表・数式のモデル）はこれで完成とし、test を見た後の調整はしない。結果は `results/val/analysis/assemble_all.md`・`results/test/analysis/assemble_all.md` | natsuko |
 | 2026-12-04 | `route.py` の振り分けの最後に、数式の箱を墨に合わせ直す `fit_math_to_ink` を足した（数式のモデル（paddle_math）の側で本物のスクショを読んだら、切り抜きが上下にずれて Σ の添字が切れたり、前の行の切れ端が入ったりしていたため）。墨を太らせてつないだかたまり（Σ と添字、分数の上下がつながる）のうち、上下の真ん中が箱の中にあるもの・連立の { でくくった数行（1.8〜4 行分の高さ）・箱の真ん中を含むもの（文の行は除く）で箱を作り直し、同じ高さに並ぶ続き（∴ a=… など。5 行分以内）まで横に広げる。取り込んだ行はほかの文のブロックから抜く。文の行の中の Σ の添字だけのかけら（1 行より低い数式のブロック）は消す。広げると日本語の文の行（ひらがな・漢字が 2 字以上で 3 割以上）まで入るときは元の箱のまま。表・図に重なる墨は使わない。val（854枚）で f1 0.724 → 0.729、miou 0.839 → 0.844、数式の recall / precision 0.73 / 0.77 → 0.75 / 0.80、表・図・コードは小数2桁まで変わらない。test（821枚、合わせるのには使っていない）で f1 0.733 → 0.736、数式 0.73 / 0.76 → 0.75 / 0.78。本物のスクショの数式のページ 25 枚で、数式の切り抜きを目で見て、そのまま数式のモデルに渡せるものが 91 / 135（67%）→ 124 / 129（96%）。残りの 5 個は、項目の番号が抜けた・文の行を数式にした・上に切れ端が入った・左が切れた・下が切れた（直す前から）、がそれぞれ 1 個 | natsuko |
 | 2026-12-04 | `assemble.py` の入口 `predict` に数式のモデル（paddle_math）をつないだ（`math="paddle"` が既定、`math="none"`・`--math none` で呼ばない）。表のモデルと同じく `load_models` が1回だけ読み込み、読み込めないときは呼ばずに理由を `params["errors"]` に残す。IR の `params["math"]` に使ったモデルの名前を書く。ikumi の `table_math.py` の数式のモデルは、DESIGN.md の決めごと（2026-12-03、オペレータからは呼ばない）のとおり選べるようにしていない。本物のスクショ（数式のページ 2 枚・表のページ 1 枚）を入口から読み、文字・表・数式のモデルがエラー無しで呼ばれ、数式に LaTeX が入ることを確かめた | natsuko |
 | 2026-12-04 | ① オペレータ（学習版 `train.py`、w = 0.94 のまま）を完成とし、test で1回だけ測った。先に test の特徴量を20個で測り直した（前の12個の値は全部同じ）。test（821枚）で `cer_page` 0.1177 → 0.1084（差の埋まり具合 24%。val では 40%）、f1 0.581 → 0.583。ルール版は 0.1099・f1 0.594（20%）。結果は `results/test/analysis/test.md`。これ以上 ① の精度は上げない | natsuko |

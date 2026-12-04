@@ -4,6 +4,7 @@
     python -m operator_ai.assemble 画像 [--out 出力.ir.json] [--ocr tesseract:invert]   # 1枚をラベル付きIRにする
     python -m operator_ai.assemble --eval val    # 保存した OCR の結果で採点する（up2 のままと ① が選んだ OCR を比べる）
     python -m operator_ai.assemble --eval val --table paddle   # 表のモデルをつないで、表の中身を採点する
+    python -m operator_ai.assemble --eval val --all            # 文字・表・数式のモデルを全部つないで採点する
     python -m operator_ai.assemble 画像 --math none             # 数式のモデルを呼ばない（数式は tex なし）
 
 評価の登録簿（evaluation/models.json）・エディタからは predict(画像) を呼ぶ
@@ -474,6 +475,92 @@ def report_tables(r: dict, table: str) -> str:
     ])  # fmt: skip
 
 
+ALL_WAYS = {"off": "モデルを呼ばない", "on": "全部のモデルをつなぐ"}
+ALL_KEYS = ("f1", "miou", "label_acc", "level_acc", "cer", "math_ter")
+ALL_LABELS = ("paragraph", "heading", "list", "caption", "title", "author", "date", "other",
+              "code", "math", "table", "figure")
+
+
+def evaluate_all(dataset: str, limit: int | None = None) -> dict:
+    """文字・表・数式のモデルを全部つないだ IR（predict と同じ）を、モデルを呼ばない IR と並べて正解と比べる。
+    ① が選んだ OCR の行に入れ替えたもの。数式は tex のトークン誤り率（math_ter）と tex が入った割合、
+    表は表の文字の CER（evaluate_tables と同じ数え方。image_dataset の正解の表は cells を持たないため）"""
+    import time
+
+    from evaluation.metrics import Counts, char_errors, count_document, label_scores, match, summarize
+    from operator_ai.score_all import page_char_errors
+
+    models, errors = load_models()
+    if errors:
+        raise SystemExit(errors[0])
+    counts = {w: Counts() for w in ALL_WAYS}
+    page = {w: [0, 0] for w in ALL_WAYS}
+    r = {"n": 0, "problems": 0, "model_errors": {}, "seconds": 0.0,
+         "math_pairs": 0, "math_tex": 0, "table_pairs": 0, "table_errors": 0, "table_chars": 0}
+    for saved in saved_cases(dataset, limit):
+        r["n"] += 1
+        plan = saved.plan("chosen")
+        gt = saved.truth.pages[0]
+        start = time.perf_counter()
+        docs = {"on": build_ir(plan, models)}
+        r["seconds"] += time.perf_counter() - start
+        docs["off"] = build_ir(plan)
+        for way, doc in docs.items():
+            r["problems"] += len(validate(doc))
+            count_document(doc, saved.truth, counts[way])
+            e = page_char_errors(doc.pages[0], gt)
+            page[way][0] += e["errors"]
+            page[way][1] += e["chars"]
+        on = docs["on"].pages[0].elements
+        for message in docs["on"].params.get("errors", []):
+            kind = message.split(" ")[0].rstrip(":")
+            r["model_errors"][kind] = r["model_errors"].get(kind, 0) + 1
+        pairs = match([el.bbox for el in on], [el.bbox for el in gt.elements])
+        for i, j in pairs:
+            p, g = on[i], gt.elements[j]
+            if g.tex is not None and p.label == "math":
+                r["math_pairs"] += 1
+                r["math_tex"] += int(p.tex is not None)
+            if g.kind == "table" and p.kind == "table" and g.text is not None:
+                r["table_pairs"] += 1
+                e, c = char_errors(table_text(p), g.text)
+                r["table_errors"] += e
+                r["table_chars"] += c
+    r["summary"] = {w: summarize(c) for w, c in counts.items()}
+    r["page_cer"] = {w: e / max(n, 1) for w, (e, n) in page.items()}
+    r["labels"] = {k: v for k, v in label_scores(counts["on"]).items() if k in ALL_LABELS}
+    return r
+
+
+def report_all(r: dict) -> str:
+    def num(v):
+        return "—" if v is None else f"{v:.3f}"
+
+    def ratio(a, b):
+        return f"{a / b:.3f}" if b else "—"
+
+    rows = ["| | " + " | ".join(ALL_KEYS) + " | ページ全体の CER |", "|---|" + "---|" * (len(ALL_KEYS) + 1)]
+    for way, title in ALL_WAYS.items():
+        s = r["summary"][way]
+        rows.append(f"| {title} | " + " | ".join(num(s[k]) for k in ALL_KEYS) + f" | {r['page_cer'][way]:.3f} |")
+    errors = "、".join(f"{k} {v}" for k, v in sorted(r["model_errors"].items())) or "0"
+    rows += ["",
+             f"数式：正解の数式と対応して数式と振り分けたもの {r['math_pairs']} 個のうち、tex が入った割合 "
+             f"{ratio(r['math_tex'], r['math_pairs'])}（math_ter は tex が入ったものだけで数える）",
+             f"表：正解の表と対応した表 {r['table_pairs']} 個の文字の CER {ratio(r['table_errors'], r['table_chars'])}",
+             f"1枚あたりの時間（モデルを呼ぶところ）：{ratio(r['seconds'], r['n'])} 秒",
+             f"モデルのエラー：{errors}",
+             f"IR の決めごとに合わない要素：{r['problems']}",
+             "",
+             "ラベルごと（全部のモデルをつないだもの）",
+             "",
+             "| label | 正解の数 | 予測の数 | 見つけた割合 | recall | precision | f1 |", "|---|---|---|---|---|---|---|"]
+    for label, v in r["labels"].items():
+        cells = [num(v[k]) for k in ("found_rate", "recall", "precision", "f1")]
+        rows.append(f"| {label} | {v['n_gt']} | {v['n_pred']} | " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="② オペレータ：振り分けたブロックからラベル付きIRを書く")
     parser.add_argument("image", nargs="?", help="IR にする画像")
@@ -481,6 +568,8 @@ def main() -> None:
     parser.add_argument("--ocr", help="OCR の設定（例 tesseract:invert）。省くと ① オペレータが選ぶ")
     parser.add_argument("--eval", help="採点するデータセット（例: val）")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--all", action="store_true",
+                        help="--eval と一緒に使うと、文字・表・数式のモデルを全部つないで採点する")
     parser.add_argument("--table", choices=list(TABLE_MODELS), default=None,
                         help="表のモデル（省くと paddle）。--eval と一緒に使うと、表の中身を採点する")
     parser.add_argument("--text", choices=list(TEXT_MODELS), default="chihiro",
@@ -488,6 +577,11 @@ def main() -> None:
     parser.add_argument("--math", choices=list(MATH_MODELS), default="paddle",
                         help="数式のモデル（省くと paddle。none で呼ばない）")
     args = parser.parse_args()
+    if args.eval and args.all:
+        result = evaluate_all(args.eval, args.limit)
+        print(f"{args.eval}（{result['n']}枚）\n")
+        print(report_all(result))
+        return
     if args.eval and args.table:
         result = evaluate_tables(args.eval, args.limit, args.table)
         print(f"{args.eval}（{result['n']}枚）\n")

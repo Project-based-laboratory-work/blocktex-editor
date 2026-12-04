@@ -264,3 +264,20 @@ def test_table_text_joins_cells_like_truth():
 def test_plain_table_is_one_without_wrapped_cells():
     assert assemble.is_plain_table("出力 文書\n30.7 95.3\n67.3 65.8")
     assert not assemble.is_plain_table("出力 結果\n20.0 その結果、パラメータを\n入力の誤差を述べる。")
+
+
+def test_report_all_shows_both_ways_and_model_counts():
+    from operator_ai.assemble import ALL_KEYS, report_all
+
+    summary = {k: 0.5 for k in ALL_KEYS}
+    r = {"n": 2, "problems": 0, "model_errors": {"math": 1}, "seconds": 3.0, "math_pairs": 4, "math_tex": 3,
+         "table_pairs": 1, "table_errors": 1, "table_chars": 10,
+         "summary": {"off": {**summary, "math_ter": None}, "on": summary},
+         "page_cer": {"off": 0.2, "on": 0.1},
+         "labels": {"math": {"n_gt": 4, "n_pred": 4, "found_rate": 1.0, "recall": 0.75, "precision": 0.75, "f1": 0.75}}}
+    text = report_all(r)
+    assert "| モデルを呼ばない | 0.500 | 0.500 | 0.500 | 0.500 | 0.500 | — | 0.200 |" in text
+    assert "tex が入った割合 0.750" in text
+    assert "文字の CER 0.100" in text
+    assert "1.500 秒" in text
+    assert "math 1" in text
