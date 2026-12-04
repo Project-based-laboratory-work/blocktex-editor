@@ -1,9 +1,9 @@
 import cv2
 import numpy as np
 
-from text_model import Line, TextBlock, read_text
-from text_model.code import restore_indent
-from text_model.label import label_block
+from operator_ai.text_model import Line, TextBlock, read_text
+from operator_ai.text_model.code import restore_indent
+from operator_ai.text_model.label import label_block
 
 W, H = 800, 700
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -101,7 +101,7 @@ def test_restore_indent_from_box_positions():
 
 
 def test_bold_alone_makes_a_heading_only_when_it_looks_like_one():
-    from text_model.label import looks_like_heading
+    from operator_ai.text_model.label import looks_like_heading
 
     assert looks_like_heading("Overview") and looks_like_heading("目次")
     for text in ("JSONとして述べる。", "y = np.zeros(10)", "2", "3今後の課題\nその結果、", "、本研究では、"):
@@ -120,7 +120,7 @@ def test_capital_heading_is_large_by_baseline_height():
 
 
 def test_title_author_date_at_top_center():
-    from text_model.label import title_labels
+    from operator_ai.text_model.label import title_labels
 
     def centered(y, w=0.4, h=0.03):
         return (0.5 - w / 2, y, 0.5 + w / 2, y + h)

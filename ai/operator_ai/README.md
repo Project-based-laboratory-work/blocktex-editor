@@ -433,8 +433,8 @@ python -m operator_ai.assemble --eval val --table paddle      # 表のモデル�
 python -m pytest operator_ai/tests/test_assemble.py
 ```
 
-**入口は `predict(画像のパス, table="paddle", ocr=None) -> IRDocument`**（評価の登録簿 `evaluation/models.json` の `entry` に書く形。`image_ai.pipeline:predict` と同じ）。
-重いモデルは最初の1回だけ読み込み、2回目からは使い回す（`load_models`）。表のモデルは既定で [paddle_table](../paddle_table/README.md)（`pip install -r paddle_table/requirements.txt` が要る）。
+**入口は `predict(画像のパス, table="paddle", ocr=None, text="chihiro") -> IRDocument`**（評価の登録簿 `evaluation/models.json` の `entry` に書く形。`image_ai.pipeline:predict` と同じ）。
+重いモデルは最初の1回だけ読み込み、2回目からは使い回す（`load_models`）。文字のモデルは既定で chihiro の text_model（`operator_ai/text_model/`。PR #83 で移る前の `ai/text_model/` でも読む。`text="none"` で呼ばない）。表のモデルは既定で [paddle_table](../paddle_table/README.md)（`pip install -r paddle_table/requirements.txt` が要る）。
 PaddleOCR が入っていないときも止まらず、表は箱だけ書き、理由を `params["errors"]` に残す。`table="none"` で表のモデルを呼ばない。
 
 - 流れ：① オペレータ（`train.py` の保存したモデル）で OCR の設定を選ぶ → up2 でレイアウト解析・振り分け → **文字だけ ① が選んだ OCR の行に入れ替える**（`layout.attach_lines`）→ 各モデルを呼んで IR を書く。振り分けを up2 の行で決めるのは、しきい値を up2 で決めたため
@@ -451,7 +451,17 @@ PaddleOCR が入っていないときも止まらず、表は箱だけ書き、�
 | ① が選んだ OCR の行に入れ替え | **0.729** | **0.147** |
 
 - ① は 854 枚のうち 289 枚で up2 以外を選んだ（EasyOCR up2_lowtext 141 枚など）。IR の決めごとに合わない要素は 0
-- ラベルで見ると、code f1 0.82・math 0.75・table 0.92・figure 0.98。見出し・段落などのラベルは、文字のモデル（chihiro）が入ると付く
+- ラベルで見ると、code f1 0.82・math 0.75・table 0.92・figure 0.98。見出し・段落などのラベルは、文字のモデル（chihiro）が入ると付く（2026-12-03 に `predict` につないだ。下）
+
+文字のモデルをつないだ `predict` を、1枚ずつ動かして時間を測った（2026-12-03、Mac の CPU。PR #83 の text_model で）。val の採点はまだしていない：
+
+| 画像 | ① が選んだ OCR | 時間 | 出てきたラベル |
+|---|---|---|---|
+| 本物のスクショ（ocr/sample の eng 2枚） | `tesseract:up2` | 約13秒 | PREFACE・LETTER FROM WENDELL PHILLIPS, ESQ. を heading、ほかは paragraph |
+| val `doc_000000_p1_v0`（表1つ） | `easyocr:up2_lowtext` | 約180秒（2回目からは約80〜90秒） | paragraph 10・math 2・table 1 |
+
+- 時間の内訳（val の1枚）：① 0.1秒、up2 3〜4秒、**EasyOCR（CPU）60〜90秒**、文字のモデル 0.1秒、表のモデル 8秒（1つ）。モデルの読み込みは最初の1回だけ約20秒
+- 遅いのは ① が EasyOCR を選んだページ（val では 854枚のうち 141枚）だけ。Tesseract を選んだページは十数秒で終わる
 - （数式を足す前に測ったもの）どのブロックにも入らない行を1行ずつのブロックにしたときは、ページ全体の CER 0.145 だが f1 0.711（細切れの箱が増える）。段落にまとめると f1 は 0.724 に上がるが、CER は 0.149 になる。ページ全体の CER は、ブロックの中の行の位置を高さで等分して決める（`score_all.split_lines`）ので、大きさの違う行（見出しと本文）が1つのブロックに入ると、行を別の正解のブロックに数えてしまうことがある
 
 表のモデル（paddle_table）をつないだときの、val の表の中身（`--eval val --table paddle`、2026-12-03、[results/val/analysis/assemble_table.md](results/val/analysis/assemble_table.md)）：
@@ -574,6 +584,8 @@ README・評価の決めごとを変えたら、ここに足す（新しいも�
 | 日付 | 変更 | 決めた人 |
 |---|---|---|
 | 2026-12-04 | `layout.py`（レイアウト解析）を本物のスクショで見つけた間違いに合わせて直した。① 左右の端がそろった分数の線どうしを横線だけの表にしない（線の端のすぐ外まで文字が続くなら切る）、② 上下の罫線で挟んだコード（frame=lines。行番号付き・いくつも並ぶもの）を表ではなくコードにする（罫線の中だけ、OCaml・Java の書き方も見る）、③ 白い地に貼った黒い四角（ターミナルの画像）を図にする、④ 灰色の地・色の付いたグラフを図にする、⑤ 1〜2行ぶんの高さで中身が数式の小さな格子を表にしない。本物のスクショ 99枚（縦書き 20枚を除く。コード 38・英語 20・数式 25・日本語の横書き 6・表 10）で、表 90 → 32（表の画像 10枚の 18個はそのまま）、図 1 → 14、コード 52 → 83。val（854枚）では表・図・コード・数式の当たり具合は直す前と同じ（表 0.92 / 0.92、図 0.96 / 1.00）。変わったのは2ページだけで、1つは下線をつないだ偽物の表が消えたもの、1つは隣の段の本文と重なった表を落としたもの。test はまだ見ていない。直す前と後の数は、レイアウト解析と振り分けの後（モデルは呼ばない）のブロックの数 | natsuko（Claude が夜に実施。朝に確認） |
+| 2026-12-03 | DESIGN.md の全体の図を書き直した（中身は変えていない）。text・code・table・math・figure を見分けるのは ② オペレータで、文字のモデルは code かどうかを判定し直さず、`code=True` のブロックは字下げを戻すだけ、太字のモデルは `code=False` のブロックにだけ文字のモデルの中で呼ぶ、と分かるようにした | natsuko |
+| 2026-12-03 | `assemble.py` の入口 `predict` に文字のモデル（chihiro の text_model）をつないだ（`text="chihiro"` が既定、`--text none` で呼ばない）。`operator_ai.text_model`（PR #83 の場所）を先に探し、無ければ `text_model` を読む。読み込めないときは呼ばず、理由を `params["errors"]` に残す（ページは止めない）。表の中身の採点（`--eval --table`）では文字のモデルを呼ばない。本物のスクショで見出しが付くこと、1枚の時間（Tesseract のページ約13秒、EasyOCR のページ約80〜180秒）を確かめた。val の採点はまだ | natsuko |
 | 2026-12-03 | `assemble.py` に表のモデル（paddle_table）をつなぎ、入口 `predict(画像, table="paddle", ocr=None)` を足した（評価の登録簿・エディタから呼ぶ形）。モデルは `load_models` が1回だけ読み込み、読み込めないときは呼ばずに理由を `params["errors"]` に残す。表の中身の採点 `--eval val --table paddle` を足した。val で表の文字の CER 0.122、折り返しの無い表の行の数 0.916。DESIGN.md の表・数式のモデルを natsuko の PaddleOCR 版に書き換えた（数式は作っている途中）。ikumi の `table_math.py`（#77）はオペレータからは呼ばないと DESIGN.md に書いた（どうするかは ikumi と相談する）。`evaluation/models.json` への登録はまだ（natsuko のファイルではないので頼む） | natsuko |
 | 2026-12-02 | `route.py` で罫線の無い表を足した。「表N」のキャプションのすぐ下の墨の行から、2列以上に分かれる行が続くところを表にする（セルに文章が入った表・段落に混ざった表）。罫線から見つけた表が見出しの行だけなら、墨で見つけた行まで広げる。数字の表は空白で区切られた数字だけ数える（数式を表にしない）。val で表の再現率 / 適合率 0.90 / 0.87 → 0.92 / 0.92、f1 0.727 → 0.729（① の OCR の行に入れ替えたもの）。test はまだ見ていない | natsuko |
 | 2026-12-02 | `route.py` で取りこぼしていた数式を足した。別行立てでなくても読み違えた文字の並び（日本語が少なく記号が3割以上・自信度が低い）は数式にする。段落に混ざった数式の行を切り出す。読まなかった墨を探す前に長い直線（ページの縁）を消す。val で数式の再現率 / 適合率 0.65 / 0.81 → 0.72 / 0.77、f1 0.724 → 0.727（① の OCR の行に入れ替えたもの）。test はまだ見ていない | natsuko |
