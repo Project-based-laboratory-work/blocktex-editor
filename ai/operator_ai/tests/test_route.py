@@ -272,3 +272,66 @@ def test_page_number_at_bottom_is_not_math():
     image[960:975, 360:440] = 0  # 「— 12 —」のような、OCR が読まなかったページ番号
     blocks = [block(0.1, 0.10, 0.9, ["本研究では、画像の文書をレイアウトとして確認した。"])]
     assert not any(b.route == "math" for b in route.find_unread_math(blocks, image))
+
+
+def _line_block(x0, y0, x1, y1, text, route_="text"):
+    box = (x0 / 800, y0 / 1000, x1 / 800, y1 / 1000)
+    return Block(bbox=box, kind="text", route=route_, lines=[Line(text, box)])
+
+
+def _glyphs(image, y0, y1, x0, x1):
+    """文の行の代わりに、字ぐらいの四角（16px、すき間 4px）を並べる（塗りつぶした棒だと罫線として消される）"""
+    for x in range(x0, x1, 20):
+        image[y0:y1, x:min(x + 16, x1)] = 0
+
+
+def _paragraph(image):
+    """ページの下のほうの、ふつうの高さ（20px）の3行の段落（行の高さの中央値を本物のページと同じにする）"""
+    for y in (700, 730, 760):
+        _glyphs(image, y, y + 20, 100, 700)
+    return Block(bbox=(0.125, 0.7, 0.875, 0.78), kind="text", route="text",
+                 lines=[Line("本研究では画像の文書を確認した。", (0.125, y, 0.875, y + 0.02)) for y in (0.7, 0.73, 0.76)])
+
+
+def test_math_box_fits_sum_limits_and_leaves_previous_line_limits():
+    # OCR の行が Σ の途中で切れ、数式の箱が上の文の行の Σ の添字を含み、自分の Σ の下の添字を落としている
+    image = np.full((1000, 800, 3), 255, np.uint8)
+    _glyphs(image, 200, 220, 100, 700)  # 上の文の行
+    image[224:230, 300:320] = 0  # 文の行の中の Σ の下の添字
+    image[240:280, 350:370] = 0  # 数式の Σ
+    image[250:268, 372:500] = 0  # 数式の続き
+    image[284:292, 350:370] = 0  # Σ の下の添字
+    text = _line_block(100, 200, 700, 220, "級数の和を考える。部分和が収束する場合")
+    math = _line_block(350, 226, 500, 262, "n=1 (aan+ Bbn)", "math")
+    out = route.fit_math_to_ink([text, math, _paragraph(image)], image)
+    fitted = [b for b in out if b.route == "math"]
+    assert len(fitted) == 1
+    x0, y0, x1, y1 = fitted[0].bbox
+    assert y0 == 240 / 1000 and y1 == 292 / 1000 and x0 == 350 / 800 and x1 == 500 / 800
+
+
+def test_sum_limits_fragment_inside_text_line_is_dropped():
+    image = np.full((1000, 800, 3), 255, np.uint8)
+    _glyphs(image, 200, 220, 100, 700)  # 文の行
+    image[224:230, 300:320] = 0  # 文の行の中の Σ の下の添字（OCR がこれだけを数式にした）
+    text = _line_block(100, 200, 700, 220, "級数の和を考える。部分和が収束する場合")
+    piece = _line_block(300, 224, 320, 230, "n=1", "math")
+    assert [b.route for b in route.fit_math_to_ink([text, piece, _paragraph(image)], image)] == ["text", "text"]
+
+
+def test_system_with_brace_is_taken_whole_with_conclusion():
+    # 連立の1行目だけが数式で、2・3行目と右の「∴ …」は文のブロックに入っている
+    image = np.full((1000, 800, 3), 255, np.uint8)
+    image[298:366, 368:374] = 0  # {
+    for y in (300, 324, 348):
+        image[y:y + 16, 380:480] = 0  # 3つの行
+    image[324:340, 560:620] = 0  # ∴ a=-2
+    first = _line_block(380, 300, 480, 316, "a+b+c=2", "math")
+    rest = Block(bbox=(380 / 800, 324 / 1000, 620 / 800, 364 / 1000), kind="text", route="text",
+                 lines=[Line("3a+2b+c=1 .@=-2", (380 / 800, 324 / 1000, 620 / 800, 340 / 1000)),
+                        Line("2aニー4", (380 / 800, 348 / 1000, 480 / 800, 364 / 1000))])  # OCR が =- をカタカナに読んだ
+    out = route.fit_math_to_ink([first, rest, _paragraph(image)], image)
+    assert [b.route for b in out] == ["math", "text"]  # 文のブロックは行を全部取られて消え、下の段落だけ残る
+    x0, y0, x1, y1 = out[0].bbox
+    assert y0 == 298 / 1000 and y1 == 366 / 1000 and x0 == 368 / 800 and x1 == 620 / 800
+    assert len(out[0].lines) == 3

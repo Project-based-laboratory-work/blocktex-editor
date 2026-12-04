@@ -29,6 +29,7 @@ from common.ir import Bbox
 from operator_ai.pipeline import Block, Line
 
 JAPANESE = re.compile(r"[぀-ヿ一-鿿]")
+HIRAGANA_KANJI = re.compile(r"[぀-ゟ一-鿿]")
 # コードらしい書き方（image_dataset のコードは C・Python・アセンブリ・シェル）
 CODE_PATTERN = re.compile(
     r"(\breturn\b|\bif\b|\bfor\b|\bwhile\b|\bclass\b|\bdef\b|\bint\b|\bchar\b|\bvoid\b|\bimport\b|\bprint|\bmain\b"
@@ -66,6 +67,13 @@ CODE_GAP_FACTOR = 1.5
 # 数式の箱を広げる：墨のかたまりまでのすき間の最大（行の高さの何倍か）と、取り込むかたまりの高さの最大（行の何行分か）
 MATH_EXPAND_GAP = 1.0
 MATH_MAX_PIECE_LINES = 3.0
+# 数式の箱を墨に合わせ直す：Σ と添字・分数の上下をつなぐための、墨を太らせる幅（行の高さの何倍か。横, 縦）と、
+# 元の箱から上下に広げてよい幅の最大（行の何行分か。前後の文の行まで取り込まないように）
+MATH_FIT_DILATE = (0.5, 0.25)
+MATH_FIT_MAX_GROW = 1.2
+MATH_FIT_TEXT_JAPANESE = 0.3  # ひらがな・漢字がこの割合以上（2字以上）の行は文の行（数式のかたまりとして取り込まない）
+MATH_FIT_ROW_GAP = 5.0  # 箱の上下の範囲に収まる墨は、横のすき間がこれ以下（行の何行分か）なら取り込む（連立の右の「∴ a=…」など）
+MATH_FIT_TALL, MATH_FIT_TALL_MAX = 1.8, 4.0  # これ以上の高さ（行の何行分か）のかたまりは、箱に半分以上かかっていれば数式に取り込む（連立の { など。高さの最大も）
 # 別行立てでなくても数式にする：日本語が少なく、記号がこの割合以上で、OCR の自信度が低い（数式を読み違えた文字の並び）
 MATH_GARBLED_SYMBOLS = 0.3
 # どのブロックにも入っていない墨を探す前に消す、長い直線の長さ（ページの幅・高さに対する割合）。
@@ -553,6 +561,107 @@ def expand_math(blocks: list[Block], image) -> list[Block]:
     return out
 
 
+def _ink_blobs(image, line: float):
+    """墨（長い罫線は除く）を MATH_FIT_DILATE だけ太らせてつないだかたまりごとの、太らせる前の墨の箱 (x0, y0, x1, y1) px"""
+    import cv2
+    import numpy as np
+
+    from operator_ai.layout import ink_mask
+
+    height, width = image.shape[:2]
+    ink = ink_mask(image).astype(np.uint8)
+    long_h = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(2, int(width * FREE_INK_MAX_RULE))), np.uint8))
+    long_v = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(2, int(height * FREE_INK_MAX_RULE)), 1), np.uint8))
+    ink[(long_h > 0) | (long_v > 0)] = 0
+    px = line * height
+    kernel = np.ones((max(1, int(px * MATH_FIT_DILATE[1])), max(1, int(px * MATH_FIT_DILATE[0]))), np.uint8)
+    n, labels = cv2.connectedComponents(cv2.dilate(ink, kernel), connectivity=8)
+    ys, xs = np.nonzero(ink)
+    owner = labels[ys, xs]
+    boxes = {}
+    for k in range(1, n):
+        sel = owner == k
+        if sel.any():
+            boxes[k] = (int(xs[sel].min()), int(ys[sel].min()), int(xs[sel].max()) + 1, int(ys[sel].max()) + 1)
+    return list(boxes.values())
+
+
+def _has_text_line(box, blocks: list[Block], width: int, height: int) -> bool:
+    """box（px）の中に真ん中がある、数式でないブロックの行に、日本語の文の行があるか"""
+    for b in blocks:
+        if b.route == "math":
+            continue
+        for ln in b.lines or []:
+            cx, cy = (ln.bbox[0] + ln.bbox[2]) / 2 * width, (ln.bbox[1] + ln.bbox[3]) / 2 * height
+            text = "".join(ln.text.split())
+            kana = len(HIRAGANA_KANJI.findall(text))  # カタカナは数えない（OCR が = を「ニ」、- を「ー」と読む）
+            if box[0] <= cx <= box[2] and box[1] <= cy <= box[3] and kana >= 2 and kana / len(text) >= MATH_FIT_TEXT_JAPANESE:
+                return True
+    return False
+
+
+def fit_math_to_ink(blocks: list[Block], image) -> list[Block]:
+    """数式の箱を、墨のかたまりに合わせ直す。OCR は Σ の下の添字を次の行・ブロックに入れたり、前の文の行の添字を
+    数式の行に入れたりするので、箱が上下にずれて、上に切れ端が入り下が切れる。
+    箱に重なる墨のかたまり（Σ と添字・分数の上下は太らせるとつながる）のうち、上下の真ん中が箱の中にあるものだけで箱を作り直す。
+    ほかのかたまりの一部でしかない小さな数式のブロック（文の行の中の Σ の添字だけ）は消す。
+    数式に取り込んだ行は、ほかの文のブロックから抜く"""
+    height, width = image.shape[:2]
+    line = _line_height(blocks)
+    blobs = _ink_blobs(image, line)
+    grow = MATH_FIT_MAX_GROW * line * height
+    out = list(blocks)
+    done: set[int] = set()  # 合わせ直した数式のブロック（id）
+    for _ in range(3 * len(blocks)):  # 前に合わせた箱に削られたブロックは、新しいブロックとしてもう一度合わせる
+        b = next((o for o in out if o.route == "math" and id(o) not in done), None)
+        if b is None:
+            break
+        x0, y0, x1, y1 = b.bbox[0] * width, b.bbox[1] * height, b.bbox[2] * width, b.bbox[3] * height
+        regions = [(o.bbox[0] * width, o.bbox[1] * height, o.bbox[2] * width, o.bbox[3] * height)
+                   for o in out if o.route in ("table", "figure")]
+        free = [p for p in blobs if not any(p[0] < r[2] and p[2] > r[0] and p[1] < r[3] and p[3] > r[1] for r in regions)]
+        touching = [p for p in free if p[0] < x1 and p[2] > x0 and p[1] < y1 and p[3] > y0]
+        owned = [p for p in touching if y0 <= (p[1] + p[3]) / 2 <= y1 and p[1] >= y0 - grow and p[3] <= y1 + grow]
+        # 連立の { や行列のかっこでくくった数行：OCR が1行目だけ数式にしても、かっこごと（数行のかたまり）取り込む
+        owned += [p for p in touching if p not in owned and p[3] - p[1] >= MATH_FIT_TALL * line * height
+                  and p[3] - p[1] <= MATH_FIT_TALL_MAX * line * height
+                  and min(p[3], y1) - max(p[1], y0) >= 0.5 * (y1 - y0)]
+        # 箱が数式の一部（分母の字だけなど）：箱の真ん中を含むかたまりが文の行でなければ、そのかたまりごと取り込む
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        owned += [p for p in touching if p not in owned and p[0] <= cx <= p[2] and p[1] <= cy <= p[3]
+                  and p[3] - p[1] <= MATH_FIT_TALL_MAX * line * height and not _has_text_line(p, out, width, height)]
+        k = next(i for i, o in enumerate(out) if o is b)
+        if not owned:
+            if touching and (y1 - y0) < line * height:  # 文の行の Σ の添字だけのかけら
+                out = out[:k] + out[k + 1:]
+            done.add(id(b))
+            continue
+        gap = MATH_FIT_ROW_GAP * line * height
+        grown = True
+        while grown:  # 同じ高さに並ぶ続き（∴ a=… など）まで横に広げる
+            bx0, by0 = min(p[0] for p in owned), min(p[1] for p in owned)
+            bx1, by1 = max(p[2] for p in owned), max(p[3] for p in owned)
+            more = [p for p in free if p not in owned and by0 <= p[1] and p[3] <= by1
+                    and max(p[0] - bx1, bx0 - p[2]) <= gap]
+            owned += more
+            grown = bool(more)
+        px_box = (min(p[0] for p in owned), min(p[1] for p in owned), max(p[2] for p in owned), max(p[3] for p in owned))
+        if _has_text_line(px_box, [o for o in out if o is not b], width, height):
+            # 広げると文の行まで入る：文の行の中の数式のかけら（Σ の添字など）なら消し、そうでなければ元の箱のまま
+            if (y1 - y0) < line * height:
+                out = out[:k] + out[k + 1:]
+            done.add(id(b))
+            continue
+        box = tuple(round(v / d, 5) for v, d in zip(px_box, (width, height, width, height)))
+        before, taken_before = _carve(out[:k], box)
+        after, taken_after = _carve(out[k + 1:], box)
+        lines = sorted([*(b.lines or []), *taken_before, *taken_after], key=lambda ln: (ln.bbox[1], ln.bbox[0]))
+        fitted = Block(bbox=box, kind=b.kind, route=b.route, label=b.label, lines=lines)
+        done.add(id(fitted))
+        out = [*before, fitted, *after]
+    return out
+
+
 def _is_math_line(line: Line, block: Block) -> bool:
     """段落の中の1行が、別行立ての数式らしいか：段落の左端から字下げされ、右端にも届かず、
     日本語が少なく、記号が多いか OCR の自信度が低い"""
@@ -612,7 +721,7 @@ def assign_routes(blocks: list[Block], image=None) -> list[Block]:
         return merged
     # 罫線の無い表をキャプションから探し、切れた表をまとめてから、読めなかった数式を足し、読めた数式の切れ端ともう一度まとめる
     merged = join_tables(find_captioned_tables(merged, image))
-    return expand_math(merge_fragments(find_unread_math(merged, image)), image)
+    return fit_math_to_ink(expand_math(merge_fragments(find_unread_math(merged, image)), image), image)
 
 
 def route_image(image_path: str) -> list[Block]:
