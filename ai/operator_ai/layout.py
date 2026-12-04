@@ -12,7 +12,8 @@
     枠だけ ＋ 中に文字が無い              → 図（kind="figure"、route="figure"。\\fbox）
     左右の端がそろった横線が2本以上 ＋ 間に文字 → 表（\\hline・booktabs）。
         ただし線の端のすぐ外まで文字が続くなら表ではない（分数の線どうしの間を通る本文）。
-        線と線の間にコードがあれば、そこだけを上下の線ごとコード（frame=lines のコードが並んだもの）
+        線と線の間にコードがあれば、そこだけを上下の線ごとコード（frame=lines のコードが並んだもの）。
+        線の左端の外にはみ出すのが細い列（行番号）だけで、間がコードなら、外の墨があってもつなぐ
     黒く塗りつぶした四角（白い地に貼ったターミナルの画像など）→ 図。中の線は罫線とみなさない
     見つけた表の見直し（refine）：灰色の地・色の付いたところが広い → 図（グラフ）、中身がコード → コード、
         1〜2行ぶんの高さで中身が数式 → 表にしない（行列のかっこ・「[ ]」の縦線でできた格子）
@@ -76,6 +77,10 @@ MAX_REGION_AREA = 0.6
 HLINE_OUTSIDE_STRIP = 0.5
 HLINE_OUTSIDE_INK = 0.03
 HLINE_OUTSIDE_LINE_INK = 0.05  # 線の端をまたぐ OCR の行1つについて、すぐ外の墨の割合がこれ以上なら、本文が通っている
+# 罫線で挟んだコードの行番号：線の左端から行の高さのこの倍の幅に収まり、その外（さらにこの倍まで）がほぼ白なら行番号の列。
+# 本物のスクショで、行番号が罫線の左端より外に出ているコードを、上の「線の端の外の墨」で切っていたため
+LINE_NUMBER_WIDTH = 1.5
+LINE_NUMBER_FAR_INK = 0.005
 # 表のうち、中が灰色で塗られたところ（白でも墨でもない）がこの割合以上なら図（目盛りの線が入ったグラフ）
 CHART_MIN_GRAY = 0.35
 CHART_BELOW_PAGE = 20  # 灰色とみなすのは、ページの地よりこれだけ暗いところ（0〜255）
@@ -295,6 +300,7 @@ def find_regions(segments: list[Segment], line_boxes: list[tuple[float, float, f
         if taken[i]:
             continue
         chain = [first]
+        numbered = False
         for j in range(i + 1, len(rest)):
             s, last = rest[j], chain[-1]
             if taken[j] or not (_near(s.x0, first.x0, HLINE_ALIGN * width) and _near(s.x1, first.x1, HLINE_ALIGN * width)):
@@ -305,7 +311,11 @@ def find_regions(segments: list[Segment], line_boxes: list[tuple[float, float, f
             if not any(_inside(_center(b), between) for b in line_boxes) and _ink_ratio(ink, between) < MIN_INK_BETWEEN:
                 break
             if _ink_outside(ink, line_boxes, first.x0, first.x1, last.y1, s.y0, strip):
-                break  # 線の端のすぐ外にも墨が続く（分数の線どうしの間を通る本文）
+                gap = [t for b, t in zip(line_boxes, line_texts or []) if _inside(_center(b), between)]
+                if not (_line_numbers_left(ink, first.x0, first.x1, last.y1, s.y0, line_height, strip)
+                        and looks_like_code(gap)):
+                    break  # 線の端のすぐ外にも墨が続く（分数の線どうしの間を通る本文）
+                numbered = True  # 外に出ているのは行番号だけ
             chain.append(s)
             taken[j] = True
         if len(chain) >= 2:
@@ -317,7 +327,8 @@ def find_regions(segments: list[Segment], line_boxes: list[tuple[float, float, f
                      if looks_like_code([t for b, t in zip(line_boxes, line_texts or [])
                                          if _inside(_center(b), (x0, chain[k].y1, x1, chain[k + 1].y0))])]
             if codes:
-                regions += [Region((x0, float(chain[k].y0), x1, float(chain[k + 1].y1)), "code") for k in codes]
+                left = max(0.0, x0 - LINE_NUMBER_WIDTH * line_height) if numbered else x0  # 行番号の列も入れる
+                regions += [Region((left, float(chain[k].y0), x1, float(chain[k + 1].y1)), "code") for k in codes]
             else:
                 regions.append(Region((x0, float(chain[0].y0), x1, float(chain[-1].y1)), "table"))
     return regions
@@ -339,6 +350,20 @@ def _ink_outside(ink: np.ndarray, line_boxes: list[tuple[float, float, float, fl
         if b[0] < x0 - 2 and _ink_ratio(ink, (x0 - strip, b[1], x0 - 2, b[3])) >= HLINE_OUTSIDE_LINE_INK:
             return True
     return False
+
+
+def _line_numbers_left(ink: np.ndarray, x0: float, x1: float, y0: float, y1: float, line_height: float,
+                       strip: int) -> bool:
+    """y0〜y1 の間で、線の外の墨が左端のすぐ外の細い列（行番号）だけか。右端の外は白く、
+    左端から行の高さの LINE_NUMBER_WIDTH 倍の幅に墨があり、その外（さらに同じ幅）はほぼ白"""
+    width = LINE_NUMBER_WIDTH * line_height
+    if x0 - width < 0:
+        return False
+    if _ink_ratio(ink, (x1 + 2, y0 + 2, x1 + strip, y1 - 2)) >= HLINE_OUTSIDE_INK:
+        return False
+    near = _ink_ratio(ink, (x0 - width, y0 + 2, x0 - 2, y1 - 2))
+    far = _ink_ratio(ink, (x0 - 2 * width, y0 + 2, x0 - width, y1 - 2))
+    return near > 0 and far < LINE_NUMBER_FAR_INK
 
 
 def members_of(segments: list[Segment], members: list[int]) -> list[Segment]:

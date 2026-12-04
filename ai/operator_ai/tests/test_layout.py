@@ -269,3 +269,24 @@ def test_dark_page_is_inverted_before_finding_rules():
     image[100:400, 100] = 230
     image[100:400, 499] = 230
     assert [r.kind for r in regions(image)] == ["figure"]
+
+
+def test_ruled_code_with_line_numbers_outside_the_rules_is_code():
+    # 行番号が罫線の左端より外に出ている、上下の罫線で挟んだコード → 切らずにコード（行番号の列も入れる）
+    image = blank()
+    image[100:102, 100:600] = 0
+    image[300:302, 100:600] = 0
+    boxes = [(110, 120 + 40 * k, 500, 140 + 40 * k) for k in range(4)]
+    for b in boxes:
+        text(image, *b)
+    for k in range(4):
+        text(image, 88, 122 + 40 * k, 96, 138 + 40 * k)  # 行番号
+    texts = ["int x = 0;", "for (int i = 0; i < n; i++) {", "    x += i;", "}"]
+    ink = layout.ink_mask(image)
+    found = layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, texts)
+    assert [r.kind for r in found] == ["code"]
+    assert found[0].bbox[0] < 88
+    # 左の外の墨が広く続く（本文）なら、今までどおり切る
+    text(image, 20, 202, 94, 218)
+    ink = layout.ink_mask(image)
+    assert layout.find_regions(layout.find_segments(ink, 20.0), boxes, ink, texts) == []
