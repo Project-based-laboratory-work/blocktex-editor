@@ -1,6 +1,6 @@
-# オペレータが返すもの・モデルとの受け渡し（設計・案）
+# オペレータが返すもの・モデルとの受け渡し（設計）
 
-**状態：案（2026-12-02、natsuko）。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。表・数式のモデルは natsuko が PaddleOCR で作る（下の表）。**
+**状態：この設計のとおりに作り、全部のモデルをつないで val・test で測った（2026-12-04、natsuko。結果は [README](README.md) の「全部のモデルをつないだ結果」）。2026-12-02 に案として書いた。太字は chihiro の「太字のモデル（bold_detector）の設計」に合わせた。表・数式のモデルは natsuko が PaddleOCR で作った（下の表）。**
 **文字のモデルと太字のモデルの呼ぶ順（文字のモデルの中で太字のモデルを呼ぶ）と、`TextResult.bold` は chihiro の提案（2026-12-02「文字のモデルと太字のモデルの呼ぶ順（提案）」）で natsuko・chihiro が合意。**
 型は [pipeline.py](pipeline.py)。関数の名前・置き場所は各モデルの担当が決めてよい。**渡すもの・返すもの・決めごと**が合っていれば、オペレータ側で合わせる。
 
@@ -17,7 +17,7 @@
       │     └ code（code=True） → コードかどうかは判定し直さない。字下げの空白を戻して label="code" で返すだけ
       │                           （太字のモデルには回さない）
       ├ table  → 表のモデル（natsuko の paddle_table）
-      ├ math   → 数式のモデル（natsuko が PaddleOCR で作る。作っている途中）
+      ├ math   → 数式のモデル（natsuko の paddle_math。PaddleOCR）
       └ figure → モデルは呼ばない（IR に bbox だけ書く。切り抜きは後ろの common/figures.py）
  → オペレータが各モデルの結果を IR に書く
  → ラベル付きIR
@@ -25,7 +25,7 @@
 
 | 担当 | 作るもの |
 |---|---|
-| natsuko | ① オペレータ、レイアウト解析、② オペレータ（振り分け・各モデルを呼ぶ・IR に書く）、表のモデル（paddle_table、PaddleOCR）、数式のモデル（PaddleOCR で作る） |
+| natsuko | ① オペレータ、レイアウト解析、② オペレータ（振り分け・各モデルを呼ぶ・IR に書く）、表のモデル（paddle_table、PaddleOCR）、数式のモデル（paddle_math、PaddleOCR） |
 | chihiro | 文字のモデル（コードを含む）、太字のモデル |
 
 表のモデルは 2026-12-02 に natsuko・chihiro が決めた（PR #71 のコメント）。数式のモデルは 2026-12-03 に natsuko が決めた（ikumi の math_ocr の重みはもらわない）。
@@ -196,6 +196,7 @@ element = table.element(crop, bbox=block.bbox)   # -> Element（kind="table"、l
 - [assemble.py](assemble.py) の `paddle_table_reader` が包み、`load_models(table="paddle")` が1回だけ読み込む。`predict(画像, table="none")` にすると表のモデルを呼ばない
 - PaddleOCR が入っていない・読み込めないときは、表のモデルを呼ばずにページを読み、理由を IR の `params["errors"]` に残す
 - 試験用の表 500 個で image_table（表AI ＋ EasyOCR）と比べ、形は同じ（0.990）、セルの文字 0.797 → 0.991、揃え 0.898 → 0.911 だったので paddle_table にした（[paddle_table の README](../paddle_table/README.md)）
+- オペレータにつないだとき（2026-12-04）、正解の表と対応した表の文字の CER は val・test とも 0.082
 
 ## 数式のモデル（natsuko、PaddleOCR）
 
@@ -211,6 +212,7 @@ latex = read_math(crop)  # -> str | None
 - [assemble.py](assemble.py) の `paddle_math_reader` が包み、`load_models(math="paddle")` が1回だけ読み込む。`predict(画像, math="none")` にすると数式のモデルを呼ばない（数式は `tex` なし）
 - PaddleOCR が入っていない・読み込めないときは、数式のモデルを呼ばずにページを読み、理由を IR の `params["errors"]` に残す
 - 文中の数式（文字のブロックの中の数式、IR の `Run.tex`）はこの設計では扱わない
+- オペレータにつないだとき（2026-12-04）、数式と振り分けて正解と対応したものには全部 tex が入り、トークン誤り率は val 0.076・test 0.095
 
 ## 表・数式のモデルの呼び方（ikumi、[table_math.py](table_math.py)、2026-12-03）
 
@@ -240,7 +242,6 @@ doc = build_ir(plan, Models(read_text=..., read_table=read_table, read_math=read
 ## まだ決めていないこと
 
 - ① が EasyOCR を選んだときの行の箱（`attach_lines` は、EasyOCR の検出の箱を1行とみなして入れる。val ではつないで f1・CER とも良くなった。本物のスクショで確かめる）
-- ② オペレータが code・math・table を見分けるルールは1つ目ができた（route.py）。val だけで決めたので、本物のスクショと test で確かめる（natsuko）
+- ② オペレータが code・math・table を見分けるルール（route.py・layout.py）は、val で決め、本物のスクショ 99枚で直し（2026-12-04）、test で1回だけ測った（README の「全部のモデルをつないだ結果」）。これで natsuko の分は終わり
 - 本文の箱の選び方の数字（±15%・2 行以上・3 つ以上）は、本物のスクショで確かめて決める（chihiro。文字のモデルの中）
-- 文字のモデル・数式のモデルの関数の名前と置き場所（各モデルの担当が決める）
-- エディタから選べるようにする `evaluation/models.json` への登録（`entry` は `operator_ai.assemble:predict`、`input` は `image`）。natsuko のファイルではないので、登録を頼む
+- 文字のモデルが list・other のラベルを返さない（test で一度も付かない）。返すようにするか（chihiro と相談する）
