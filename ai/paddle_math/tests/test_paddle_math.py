@@ -47,6 +47,12 @@ def test_matrix_left_as_is():
     assert tidy(raw) == raw
 
 
+def test_nested_environment_inside_aligned_kept():
+    # aligned の中に連立の array があるとき、外すと \begin{array}{l} のかっこが消えて壊れる
+    raw = r"\begin{aligned}&\left\{\begin{array}{l}2a+b=0\\ a+b=1\end{array}\right.\quad\therefore a=-1\\ \end{aligned}"
+    assert tidy(raw) == raw
+
+
 def test_single_column_array_unwrapped():
     assert tidy(r"\begin{array}{r}{d s^{2}=-d t^{2}}\end{array}") == r"ds^{2}=-dt^{2}"
     assert tidy(r"\begin{array}{l l}{\hat{\nabla}_{m}\epsilon\neq0.}\\ \end{array}") == r"\hat{\nabla}_{m}\epsilon\neq0."
@@ -60,6 +66,13 @@ def test_font_switch_kept_to_its_group():
     assert tidy(r"{\cal L}=\frac{G}{16\pi}R") == r"\mathcal{L}=\frac{G}{16\pi}R"
     assert tidy(r"\frac{d\hat{\bf P}}{d\tau}") == r"\frac{d\hat{\mathbf{P}}}{d\tau}"
     assert tidy(r"{\rm e}^{x}") == r"\mathrm{e}^{x}"
+
+
+def test_double_subscript_split():
+    # {}_nC_k を \sum_{k=0}^{n}_{n}C_{k} と読むと Double subscript で組めない
+    assert tidy(r"\sum_{k=0}^{n}_{n}\mathrm{C}_{k}") == r"\sum_{k=0}^{n}{}_{n}\mathrm{C}_{k}"
+    assert tidy("x_{i}^{2}+y^{2}_{j}") == "x_{i}^{2}+y^{2}_{j}"  # 1回ずつならそのまま
+    assert tidy("a_{1}_{2}") == "a_{1}{}_{2}"
 
 
 def test_mathrm_spaces_removed():
@@ -113,6 +126,12 @@ def test_fix_tail_leaves_dots_alone():
     assert fix_tail(r"1,2,\ldots", _formula(dot=True)) == r"1,2,\ldots"
     assert fix_tail(r"1,2,\ldots.", _formula(dot=False)) == r"1,2,\ldots."
     assert fix_tail("", _formula(dot=True)) == ""
+
+
+def test_fix_tail_keeps_invisible_delimiter():
+    # \left\{ … \right. の「.」は句読点ではない。消すと \right だけ残って組めない
+    assert fix_tail(r"a=\left\{\begin{array}{c}1\\2\end{array}\right.", _formula(dot=False)) == r"a=\left\{\begin{array}{c}1\\2\end{array}\right."
+    assert fix_tail(r"\bigl. x \bigr.", _formula(dot=False)) == r"\bigl. x \bigr."
 
 
 def test_prepare_inverts_dark_and_pads():

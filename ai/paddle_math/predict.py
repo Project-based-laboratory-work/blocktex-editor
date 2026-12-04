@@ -98,6 +98,41 @@ def brace_scripts(tokens: list[str]) -> list[str]:
     return out
 
 
+def split_double_scripts(tokens: list[str]) -> list[str]:
+    """同じ字に2回目の _ か ^ が付くとき（\\sum_{k=0}^{n}_{n}C_{k} のように {}_nC_k を読んだもの）、前に {} を入れる。
+    そのままでは Double subscript で組めない"""
+    out: list[str] = []
+    seen: set[str] = set()  # 今の字にもう付いた _ ^
+    depth = 0
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("_", "^"):
+            if t in seen:
+                out += ["{", "}"]
+                seen = set()
+            seen.add(t)
+            out.append(t)
+            i += 1
+            if i < len(tokens) and tokens[i] == "{":  # 添字のかっこの中身は丸ごと写す
+                depth = 0
+                while i < len(tokens):
+                    depth += {"{": 1, "}": -1}.get(tokens[i], 0)
+                    out.append(tokens[i])
+                    i += 1
+                    if depth == 0:
+                        break
+            elif i < len(tokens):
+                out.append(tokens[i])
+                i += 1
+            continue
+        if t not in ("\\limits", "\\nolimits", "'", "\\prime"):
+            seen = set()
+        out.append(t)
+        i += 1
+    return out
+
+
 def align_mark(tokens: list[str]) -> list[str]:
     """最初の関係記号（{} の外）の前に & を置く。関係記号が無ければそのまま"""
     depth = 0
@@ -119,12 +154,13 @@ def tidy(latex: str) -> str:
     s = s.strip()
     wrapper = _WRAPPER.match(s)
     array = _ARRAY.match(s)
+    whole = s
     if wrapper:
         s = wrapper.group(2)
     elif array and "&" not in array.group(1) and "\\begin" not in array.group(1):
         s = array.group(1)
-    elif "\\begin" in s:  # 行列などの環境が中にある：{} の意味が変わるので、上の書き換えだけにする
-        return " ".join(s.split())
+    if "\\begin" in s:  # 行列・連立の array などの環境が中にある：{} と \\ の意味が変わるので、上の書き換えだけにする
+        return " ".join(whole.split())
     texts: list[str] = []
 
     def hide(match: re.Match) -> str:  # \text{...} を1つの記号に置き換えておき、最後に戻す
@@ -138,7 +174,7 @@ def tidy(latex: str) -> str:
     rows = []
     for row in re.split(r"\\\\(?:\[[^\]]*\])?", s):
         tokens = [t for t in tokenize(row) if t not in ("&", "\\hline")]
-        tokens = brace_scripts(strip_groups(tokens))
+        tokens = split_double_scripts(brace_scripts(strip_groups(tokens)))
         if tokens:
             rows.append(tokens)
     if not rows:
@@ -163,6 +199,8 @@ def prepare(crop: Image.Image, pad: int = PAD) -> np.ndarray:
 # 答えの最後の句読点（前後の空白の指定ごと）
 _TAIL = re.compile(r"(?:\s|\\[,;:! ]|\\q?quad|~)*([.,])(?:\s|\\[,;:! ]|\\q?quad|~)*$")
 _DOTS = ("\\ldots", "\\dots", "\\cdots", ".")
+# \right. の「.」は見えないかっこで、句読点ではない（消すと LaTeX として組めなくなる）
+_SIZED = re.compile(r"\\(?:right|left|middle|[bB]igg?[lrm]?)\s*$")
 
 
 def ink_parts(crop: Image.Image, level: int) -> list[tuple[int, int, int, int, int]]:
@@ -224,7 +262,7 @@ def fix_tail(latex: str, crop: Image.Image) -> str:
         return latex
     tail = _TAIL.search(latex)
     if tail:
-        if latex[: tail.start()].endswith(_DOTS):
+        if latex[: tail.start()].endswith(_DOTS) or _SIZED.search(latex[: tail.start()]):
             return latex
         return latex[: tail.start()] if ends_with_glyph(crop) else latex
     if latex.rstrip().endswith(_DOTS):
