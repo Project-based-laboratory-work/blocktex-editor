@@ -62,6 +62,18 @@ def test_split_lines_keeps_dots_with_their_line():
     assert len(split_lines(img, (0, 0, 200, 60))) == 1
 
 
+def test_split_lines_dot_band_does_not_lower_the_gap():
+    # issue #86 の帯：点 5px（17〜22）、すき間 3px、本体 24px（25〜49）
+    # 中央値を基準にすると 2.9px で点が分かれた。一番高い帯（24px × 0.2 = 4.8px）なら点はつながる
+    img = np.full((100, 100), 255, np.uint8)
+    img[17:22, 10:15] = 0
+    img[25:49, 10:60] = 0
+    assert [(t, b) for _, t, _, b in split_lines(img, (0, 0, 100, 100))] == [(17, 49)]
+    # 11px あけた次の行は分かれる
+    img[60:84, 10:60] = 0
+    assert [(t, b) for _, t, _, b in split_lines(img, (0, 0, 100, 100))] == [(17, 49), (60, 84)]
+
+
 def test_split_lines_of_blank_box_is_empty():
     assert split_lines(np.full((50, 50), 255, np.uint8), (0, 0, 50, 50)) == []
 
