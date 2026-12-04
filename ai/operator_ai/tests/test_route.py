@@ -229,3 +229,46 @@ def test_set_braces_do_not_make_code():
     assert route.route_of(formula, page_with(formula)) != "code"
     for line in ["int a[] = {1, 2};", "while (x) {", 'print(f"{x}")']:
         assert route.is_code_line(line)
+
+
+def table_block(x0, y0, x1, y1, texts=()):
+    lines = [Line(t, (x0, y0 + i * H * 1.2, x1, y0 + i * H * 1.2 + H), 0.9) for i, t in enumerate(texts)]
+    return Block(bbox=(x0, y0, x1, y1), kind="table", route="table", lines=lines)
+
+
+def test_thin_table_inside_table_is_merged():
+    body = table_block(0.1, 0.2, 0.9, 0.8, ["期首残高 204, 447 213, 825", "配当金 A342, 247 A406, 332"])
+    thin = table_block(0.7, 0.4, 0.91, 0.8)  # 数字の列の下の短い横線だけの、中身の無い表
+    out = route.join_tables([body, thin])
+    assert [b.route for b in out] == ["table"]
+    assert out[0].bbox == (0.1, 0.2, 0.91, 0.8) and len(out[0].lines) == 2
+
+
+def test_header_band_joins_body_with_rows_between():
+    band = table_block(0.1, 0.10, 0.9, 0.15, ["前期 当期"])
+    between = block(0.1, 0.16, 0.9, ["営業活動によるキャッシュ・フロー", "四半期純利益 929, 619 701, 188"])
+    body = table_block(0.1, 0.22, 0.9, 0.6, ["減価償却費等 383, 593 280, 040"])
+    out = route.join_tables([band, between, body])
+    assert [b.route for b in out] == ["table"]
+    assert out[0].bbox == (0.1, 0.1, 0.9, 0.6) and len(out[0].lines) == 4
+    # 上の表が高い（見出しの帯でない）ときや、間に「表2」があるときはつながない
+    tall = table_block(0.1, 0.02, 0.9, 0.15, ["売上 1, 000 2, 000"])
+    assert len([b for b in route.join_tables([tall, between, body]) if b.route == "table"]) == 2
+    caption = block(0.1, 0.16, 0.9, ["表2 キャッシュ・フロー"])
+    assert len([b for b in route.join_tables([band, caption, body]) if b.route == "table"]) == 2
+
+
+def test_total_row_just_below_table_is_taken_in():
+    body = table_block(0.1, 0.2, 0.9, 0.6, ["期末残高 763, 321 755, 831"])
+    tail = block(0.12, 0.605, 0.9, ["四半期包括利益合計1, 053, 806 1, 081, 420", "となり、前期より増えた。"])
+    out = route.join_tables([body, tail])
+    # 最後の行の下に半行分の余白を足す（次の行「となり、…」にはかからない）
+    assert out[0].route == "table" and out[0].bbox[3] == round(min(0.605 + H + 0.5 * H, 0.605 + 1.2 * H), 5)
+    assert out[1].route == "text" and out[1].lines[0].text.startswith("となり")
+
+
+def test_page_number_at_bottom_is_not_math():
+    image = blank_page()
+    image[960:975, 360:440] = 0  # 「— 12 —」のような、OCR が読まなかったページ番号
+    blocks = [block(0.1, 0.10, 0.9, ["本研究では、画像の文書をレイアウトとして確認した。"])]
+    assert not any(b.route == "math" for b in route.find_unread_math(blocks, image))
