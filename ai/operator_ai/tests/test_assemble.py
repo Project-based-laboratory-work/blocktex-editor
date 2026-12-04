@@ -147,7 +147,7 @@ def test_table_and_math_models_get_crops(tmp_path):
 
 @pytest.fixture
 def fresh_models(monkeypatch):
-    """読み込み済みのモデルを空にし、文字・表のモデルを偽物に差し替える"""
+    """読み込み済みのモデルを空にし、文字・表・数式のモデルを偽物に差し替える"""
     monkeypatch.setattr(assemble, "_loaded", {})
     calls = []
 
@@ -164,6 +164,12 @@ def fresh_models(monkeypatch):
 
     monkeypatch.setattr(assemble, "TABLE_MODELS", {"paddle": fake_loader, "broken": broken_loader, "none": None})
     monkeypatch.setattr(assemble, "TEXT_MODELS", {"chihiro": fake_text_loader, "broken": broken_loader, "none": None})
+
+    def fake_math_loader():
+        calls.append("math")
+        return lambda crop: " \\frac{1}{2} "
+
+    monkeypatch.setattr(assemble, "MATH_MODELS", {"paddle": fake_math_loader, "broken": broken_loader, "none": None})
     return calls
 
 
@@ -171,12 +177,14 @@ def test_models_are_loaded_once(fresh_models):
     first, errors = assemble.load_models("paddle")
     second, _ = assemble.load_models("paddle")
     assert errors == [] and first.read_table is second.read_table and first.read_text is second.read_text
-    assert fresh_models == ["text", 1]
+    assert first.read_math is second.read_math
+    assert fresh_models == ["text", 1, "math"]
 
 
 def test_none_calls_no_model(fresh_models):
-    models, errors = assemble.load_models("none", text="none")
-    assert models.read_table is None and models.read_text is None and errors == [] and fresh_models == []
+    models, errors = assemble.load_models("none", text="none", math="none")
+    assert models.read_table is None and models.read_text is None and models.read_math is None
+    assert errors == [] and fresh_models == []
 
 
 def test_unknown_table_model_is_rejected(fresh_models):
@@ -184,12 +192,15 @@ def test_unknown_table_model_is_rejected(fresh_models):
         assemble.load_models("tatami")
     with pytest.raises(ValueError):
         assemble.load_models("paddle", text="tatami")
+    with pytest.raises(ValueError):
+        assemble.load_models("paddle", math="tatami")
 
 
 def table_plan(tmp_path):
     path = tmp_path / "page.png"
     Image.new("RGB", (200, 300), "white").save(path)
-    return plan([text_block(["表1 結果"]), Block(bbox=(0.1, 0.3, 0.9, 0.4), kind="table", route="table")], str(path))
+    return plan([text_block(["表1 結果"]), Block(bbox=(0.1, 0.3, 0.9, 0.4), kind="table", route="table"),
+                 Block(bbox=(0.3, 0.5, 0.7, 0.6), kind="text", route="math", lines=lines(["1/2"], 0.5))], str(path))
 
 
 def test_predict_writes_table_model_result(fresh_models, tmp_path, monkeypatch):
@@ -199,6 +210,25 @@ def test_predict_writes_table_model_result(fresh_models, tmp_path, monkeypatch):
     assert table.cells == [["a", "b"]] and table.bbox == (0.1, 0.3, 0.9, 0.4)
     assert doc.params["table"] == "paddle" and "errors" not in doc.params
     assert validate(doc) == []
+
+
+def test_predict_writes_math_model_result(fresh_models, tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "plan_image", lambda image_path, setting=None: table_plan(tmp_path))
+    doc = assemble.predict("page.png")
+    math = doc.pages[0].elements[2]
+    assert math.label == "math" and math.tex == "\\frac{1}{2}" and math.text == "1/2"
+    assert doc.params["math"] == "paddle" and "errors" not in doc.params
+    assert validate(doc) == []
+
+
+def test_predict_without_math_model_keeps_page(fresh_models, tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "plan_image", lambda image_path, setting=None: table_plan(tmp_path))
+    for name in ("broken", "none"):
+        doc = assemble.predict("page.png", math=name)
+        math = doc.pages[0].elements[2]
+        assert math.label == "math" and math.tex is None and math.text == "1/2"  # 数式は tex なし・OCR の文字のまま
+        assert doc.pages[0].elements[1].cells == [["a", "b"]]  # ほかのモデルはそのまま呼ぶ
+    assert doc.params["math"] == "none" and "errors" not in doc.params
 
 
 def test_predict_writes_text_model_label(fresh_models, tmp_path, monkeypatch):
