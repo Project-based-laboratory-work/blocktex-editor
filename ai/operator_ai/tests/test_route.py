@@ -210,3 +210,22 @@ def test_unread_ink_beside_figure_is_not_math():
     assert not any(b.route == "math" for b in route.find_unread_math(blocks, image))
     far = Block(bbox=(0.85, 0.3, 0.95, 0.5), kind="figure", route="figure", lines=[])  # 図が離れていれば数式のまま
     assert any(b.route == "math" for b in route.find_unread_math([blocks[0], far, blocks[2]], image))
+
+
+def test_matrix_and_fraction_rows_are_math_not_table():
+    # 行列の 0・1 を OCR がつなげて読んだ「01」「0001」は2桁と数えない
+    matrix = block(0.25, 0.3, 0.85, ["0 0 0 1 0 0 01 0001", "10 0 0 1 0 0 0 0 0 1 0", "0 1 0 0 0 1 0 0 0 1 0 0"])
+    fractions = block(0.16, 0.3, 0.8, ["ec. y 2 1 12 12 12 2 2d", "{bn}: 1 Adi 2 12 12 12 1 1 1"])
+    for b in (matrix, fractions):
+        assert not route.is_number_table(b)
+        assert route.route_of(b, page_with(b)) == "math"
+    # 2桁以上の数字・小数が半分以上の行は、これまでどおり表
+    table = block(0.3, 0.3, 0.7, ["精度 35.3 40.0", "再現率 22.9 94.4"])
+    assert route.route_of(table, page_with(table)) == "table"
+
+
+def test_set_braces_do_not_make_code():
+    formula = block(0.1, 0.3, 0.8, ["S SOME)(ee—te-1)= S(\\f|s A,{Ex})"], conf=0.5)
+    assert route.route_of(formula, page_with(formula)) != "code"
+    for line in ["int a[] = {1, 2};", "while (x) {", 'print(f"{x}")']:
+        assert route.is_code_line(line)

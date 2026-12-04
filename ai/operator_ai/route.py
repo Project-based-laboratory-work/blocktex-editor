@@ -37,6 +37,8 @@ CODE_PATTERN = re.compile(
 # 問題の番号（「(1)」「(6)」）で始まる行は、数式の行とみなしてコードらしい行に数えない
 # （OCR が「=」を「==」「!=」と読み違え、コードの書き方に当たってしまう）
 PROBLEM_NUMBER = re.compile(r"^\s*[(（]\d{1,2}[)）]")
+# 中身の短い {…}（集合の {x_k}・{e} など）は、コードの { } として数えない（シェルの ${HOME} は除く）
+SET_BRACES = re.compile(r"(?<!\$)\{[^{};\s]{1,4}\}")
 CAPTION = re.compile(r"^\s*(表|図|Table|Fig\.?|Figure)\s*\d")
 NUMBER = re.compile(r"^[\d\s.,%+\-()]*$")
 NUMBER_TOKEN = re.compile(r"(?<![\w.])[-+]?\d+(\.\d+)?%?(?![\w.])")
@@ -96,9 +98,13 @@ def features(block: Block) -> dict:
         "japanese": len(JAPANESE.findall(text)) / n,
         "symbols": sum(c.isascii() and not c.isalnum() for c in text) / n,
         "confidence": statistics.mean(confs) if confs else None,
-        "code_lines": sum(bool(CODE_PATTERN.search(ln)) and not PROBLEM_NUMBER.match(ln) for ln in lines)
-                      / max(1, len(lines)),
+        "code_lines": sum(map(is_code_line, lines)) / max(1, len(lines)),
     }
+
+
+def is_code_line(text: str) -> bool:
+    """コードらしい行か。問題の番号で始まる行と、集合の {…} だけが当たる行は数えない（数式の行）"""
+    return not PROBLEM_NUMBER.match(text) and bool(CODE_PATTERN.search(SET_BRACES.sub("", text)))
 
 
 def column_of(block: Block, blocks: list[Block]) -> tuple[float, float]:
@@ -131,20 +137,38 @@ def is_display(block: Block, blocks: list[Block]) -> bool:
     return is_alone(block, blocks, left, right)
 
 
+def _is_wide_number(word: str) -> bool:
+    """2桁以上の整数か、小数・%。「01」「0001」のような0で始まる整数は、行列の 0・1 を OCR がつなげて読んだものとみなす"""
+    digits = word.strip("+-()")
+    return "." in digits or digits.endswith("%") or (len(digits) >= 2 and not digits.startswith("0"))
+
+
 def _is_number_row(text: str) -> bool:
-    """表の行らしいか：空白で区切られた数字が2つ以上あり、そのうち1つは2桁以上か小数・%。
-    1桁の整数だけの行（「1 2 3」「2 2 2」）は、数式の分数の分子・分母や積分の上下の端を OCR が1行に読んだものとみなす"""
+    """表の行らしいか：空白で区切られた数字が2つ以上あり、その半分以上が2桁以上か小数・%。
+    1桁の整数が多い行（「1 2 3」「2 2 2」「1 0 0 1」）は、分数の分子・分母、積分の上下の端、行列の成分を
+    OCR が1行に読んだものとみなす"""
     numbers = [w for w in text.split() if NUMBER_TOKEN.fullmatch(w)]
-    return len(numbers) >= 2 and any(len(w.strip("+-%")) >= 2 for w in numbers)
+    return len(numbers) >= 2 and sum(map(_is_wide_number, numbers)) * 2 >= len(numbers)
 
 
 def is_number_table(block: Block) -> bool:
     """罫線の無い表：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占める。
     数字は空白で区切られたもの（セル）だけ数える（「X={72,0}」「51+e+8」のような数式の中の数字は数えない）。
-    1桁の整数だけの行は数えない（_is_number_row）"""
+    1桁の整数が多い行は数えない（_is_number_row）"""
     lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
     rows = sum(_is_number_row(ln) for ln in lines)
     return rows >= TABLE_MIN_NUMBER_ROWS and rows * 2 >= len(lines)
+
+
+def is_digit_array(block: Block) -> bool:
+    """行列の成分・分数の並びらしいか：数字が2つ以上並ぶ行が2行以上あり、行の半分以上を占め、
+    その数字の半分より多くが1桁の整数（is_number_table の表とは逆）"""
+    lines = [ln.text for ln in block.lines or [] if ln.text.strip()]
+    rows = [[w for w in ln.split() if NUMBER_TOKEN.fullmatch(w)] for ln in lines]
+    rows = [r for r in rows if len(r) >= 2]
+    numbers = [w for r in rows for w in r]
+    return (len(rows) >= TABLE_MIN_NUMBER_ROWS and len(rows) * 2 >= len(lines)
+            and sum(map(_is_wide_number, numbers)) * 2 < len(numbers))
 
 
 def route_of(block: Block, blocks: list[Block]) -> str:
@@ -152,6 +176,8 @@ def route_of(block: Block, blocks: list[Block]) -> str:
     if is_number_table(block):
         return "table"
     f = features(block)
+    if f["japanese"] < MAX_JAPANESE and is_digit_array(block):
+        return "math"
     if not f["text"] or NUMBER.match(f["text"]) or CAPTION.match(block.text or ""):
         return "text"
     centered = is_display(block, blocks)
