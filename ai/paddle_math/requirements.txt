@@ -1,0 +1,6 @@
+# paddle_math だけで使う（ai/requirements.txt には入れていない）。paddle_table と同じ版
+paddlepaddle==3.3.1
+paddleocr==3.7.0
+paddlex[ocr]==3.7.2
+# 採点（evaluate.py）で math_ocr.compare_pix2tex・im2latex_eval を読み込むのに要る
+pyarrow==26.0.1

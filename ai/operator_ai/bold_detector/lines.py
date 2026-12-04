@@ -2,14 +2,15 @@
 箱（段落の箱でよい）を行に分ける。
 
 箱の中で、横 1 列ごとに文字の画素があるかを見て（投影プロファイル）、文字の無い帯で切る。
-i の点や「ー」のように行の中で上下に離れた部分は、帯が細い（行の高さの MIN_LINE_GAP 倍未満）ので切らない。
+i の点や「ー」のように行の中で上下に離れた部分は、帯が細い（一番高い帯の高さの MIN_LINE_GAP 倍未満）ので切らない。
+基準を帯の高さの中央値にすると、i・j の点の小さい帯が中央値を下げ、点が別の行に分かれることがあった（issue #86）。
 """
 
 import numpy as np
 
 from operator_ai.bold_detector.stroke import Box, crop, to_ink
 
-MIN_LINE_GAP = 0.2  # 行の高さ（中央値）のこの倍より細い空白の帯では切らない
+MIN_LINE_GAP = 0.2  # 一番高い帯の高さのこの倍より細い空白の帯では切らない
 
 
 def runs(flags: np.ndarray) -> list[tuple[int, int]]:
@@ -25,7 +26,7 @@ def split_lines(gray: np.ndarray, box: Box, min_gap: float = MIN_LINE_GAP) -> li
     if ink is None:
         return []
     bands = runs(ink.any(axis=1))
-    gap = max(1.0, min_gap * float(np.median([b - a for a, b in bands])))
+    gap = max(1.0, min_gap * float(max(b - a for a, b in bands)))
     merged = [list(bands[0])]
     for a, b in bands[1:]:
         if a - merged[-1][1] < gap:
