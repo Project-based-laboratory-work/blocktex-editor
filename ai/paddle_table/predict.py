@@ -3,15 +3,18 @@
 
     python -m paddle_table.predict <表の画像> [--ocr paddle|easyocr]
 
-  1. 行・列の形とセルの箱: PaddleOCR の TableRecognitionPipelineV2（表の HTML と、セルごとの箱を返す）
-  2. セルの中身: PaddleOCR の文字認識（既定。日本語も読める PP-OCRv5）か、セルの箱を EasyOCR で読む（--ocr easyocr）
-  3. 罫線・列の揃え: image_table（ikumi）と同じやり方（image_table.predict.element_from_spans を呼ぶ。中は変えない）
+  1. 列の範囲: PaddleOCR の TableRecognitionPipelineV2 のセルの箱（HTML の td と合えばそれと、合わなければ箱の左端の集まりから）
+  2. 行とセルの中身: PaddleOCR の文字の行（PP-OCRv6 の認識）を、同じ高さに並ぶものごとに1行にし、セルの中の折り返しだけつなぐ
+     （rows_from_lines）。--ocr easyocr ならセルの中身は EasyOCR で読み直す
+  3. 罫線・列の揃え: image_table（ikumi）の element_from_spans を呼ぶ（中は変えない）。罫線は detect_rules、
+     値の列の揃えは value_aligns で決め直す
 
 IR には結合セルが無いので、colspan・rowspan のセルは左上のマスに文字を入れ、残りのマスは空文字にする。
 """
 
 import argparse
 import json
+import re
 from html.parser import HTMLParser
 
 from PIL import Image
@@ -34,6 +37,7 @@ ALIGN_MARGIN = 3
 RULE_MARGIN = 3
 # この長さ（px）以上続く横線・縦線は罫線とみなし、文字の範囲を測るときに除く
 LINE_MIN_PX = 40
+BOX_SUPPORT = 0.25  # セルの箱から列を作るとき、一番多い列の箱の数のこの割合以上の箱が左端をそろえていれば列
 
 
 class _TableHTML(HTMLParser):
@@ -116,7 +120,7 @@ def _tight(ink, box) -> tuple[float, float, float, float] | None:
     part[:, part.mean(0) > LINE_SHARE] = False
     # 罫線の交わる角に残る1画素だけの墨は数えない（2画素以上ある行・列だけ）
     ys, xs = np.flatnonzero(part.sum(1) >= 2), np.flatnonzero(part.sum(0) >= 2)
-    if not len(ys):
+    if not len(ys) or not len(xs):  # 墨が縦にも横にも1画素ずつしか続かない（点だけ）
         return None
     return x0 + xs[0], y0 + ys[0], x0 + xs[-1] + 1, y0 + ys[-1] + 1
 
@@ -158,6 +162,56 @@ def _union(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return out
 
 
+def _clusters(values: list[float], gap: float) -> list[list[float]]:
+    """並べた値を、間が gap より開くところで分ける"""
+    groups: list[list[float]] = []
+    for v in sorted(values):
+        if groups and v - groups[-1][-1] <= gap:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return groups
+
+
+def grid_from_boxes(boxes: list, lines: list[tuple[str, list[float]]]):
+    """セルの箱の数が HTML の td と合わないときの行・列の範囲。HTML は使わず、箱の左端・上端の集まりから作る。
+
+    列：箱の左端が集まるところ（一番多い列の BOX_SUPPORT 以上の箱がある）を列の始まりにし、
+        その列に入る文字の行の左端〜右端を列の範囲にする（罫線を含まない）
+    行：箱の上端が集まるところごとに、その箱の上〜下（rows_from_lines で「同じ箱か」を見るのに使う）
+    作れなければ None"""
+    import statistics
+
+    if not boxes:
+        return None
+    height = statistics.median(b[3] - b[1] for b in boxes)
+    gap = max(4.0, 0.5 * height)
+    lefts = [g for g in _clusters([b[0] for b in boxes], gap)]
+    most = max(len(g) for g in lefts)
+    starts = [statistics.median(g) for g in lefts if len(g) >= max(2, BOX_SUPPORT * most)]
+    if len(starts) < 2:
+        return None
+    edges = starts[1:] + [float("inf")]
+    found: dict[int, list[float]] = {}
+    for t, (x0, _, x1, _) in lines:
+        if not t.strip():
+            continue
+        cx = (x0 + x1) / 2
+        c = max((k for k, a in enumerate(starts) if a <= cx), default=0)
+        if x0 < starts[c] - gap or x1 > edges[c] + gap:
+            continue  # いくつかの列にまたがる見出し（結合セル）は、列の範囲に入れない
+        a, b = found.get(c, [x0, x1])
+        found[c] = [min(a, x0), max(b, x1)]
+    cols = [tuple(found[c]) for c in range(len(starts)) if c in found]
+    if len(cols) < 2:
+        return None
+    rows = []
+    for g in _clusters([b[1] for b in boxes], gap):
+        members = [b for b in boxes if g[0] <= b[1] <= g[-1]]
+        rows.append((min(b[1] for b in members), statistics.median(b[3] for b in members)))
+    return rows, cols
+
+
 def spans_from_lines(lines: list[tuple[str, list[float]]]):
     """セルの箱が使えないときの行・列の範囲。OCR の行の箱を縦・横に投げて、重なるものをまとめる。
     折り返したセルは行が分かれるが、あとで merge_wrapped_rows がつなぎ直す"""
@@ -178,37 +232,6 @@ def match_boxes(cells: list[list[str]], placed: list[tuple[int, int, int, int]],
 
 def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
     return max(0.0, min(a1, b1) - max(a0, b0))
-
-
-def assign_lines(lines: list[tuple[str, list[float]]], rows: list, cols: list) -> list[list[str]]:
-    """OCR が読んだ1行ずつ（文字, 箱 px）を、行・列の範囲に入れてマス目の文字にする。
-
-    PaddleOCR の表の HTML の文字は、セルの箱に入らなかった行（折り返した2行目など）を落としたり、
-    隣のセルに入れたりする。そこで文字は自分で入れ直す。
-      列：横の重なりが一番大きい列（重ならなければ真ん中が一番近い列）
-      行：縦の重なりが一番大きい行。重ならなければ、その行より上で一番近い行（セルの文字は上に揃えて組むので、
-          どの行にも入らない行は、上のセルの折り返し）
-    セルの中は、上から、同じ高さなら左から並べる"""
-    found: dict[tuple[int, int], list[tuple[float, float, str]]] = {}
-    for text, (x0, y0, x1, y1) in lines:
-        if not text.strip():
-            continue
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        col = max(range(len(cols)), key=lambda c: (_overlap(x0, x1, *cols[c]), -abs(cx - (cols[c][0] + cols[c][1]) / 2)))
-        y_overlaps = [_overlap(y0, y1, *r) for r in rows]
-        if max(y_overlaps) > 0:
-            row = max(range(len(rows)), key=lambda r: y_overlaps[r])
-        else:
-            above = [r for r in range(len(rows)) if rows[r][0] <= cy]
-            row = above[-1] if above else 0
-        found.setdefault((row, col), []).append((y0, y1, x0, text.strip()))
-    cells = [["" for _ in cols] for _ in rows]
-    for (r, c), items in found.items():
-        text = ""
-        for t in reading_order(items):
-            text = join_wrapped(text, t)
-        cells[r][c] = text
-    return cells
 
 
 def reading_order(items: list[tuple[float, float, float, str]]) -> list[str]:
@@ -284,6 +307,223 @@ def join_wrapped(first: str, second: str) -> str:
     return f"{first} {second}" if ascii_end and ascii_start else first + second
 
 
+# 値のセル（数字・「－」だけ）。数字は折り返さないので、下の行にあれば続きではなく別の行
+VALUE = re.compile(r"[△▲+\-−－–—(（]*[\d.,，．\s]*\d[\d.,，．\s]*[%％)）]*|[\-−－–—一ー]")
+CONTINUE_GAP = 1.0  # 同じセルの箱の中の2つの文字の行を続きとみなす、行の間のすき間の上限（文字の高さに対する割合）
+WRAP_GAP = 1.0  # 別々のセルの箱に分かれた2つの文字の行を、折り返しの続きとみなすすき間の上限
+INDENT_TOLERANCE = 0.5  # 左端の差がこれ（文字の高さに対する割合）以下なら、同じ字下げ
+
+
+def _rule_between(ink, y0: float, y1: float, x0: float, x1: float) -> bool:
+    """y0〜y1 の間（前後 RULE_MARGIN 画素を含む）に、x0〜x1 の幅の LINE_SHARE 以上途切れずに続く横線があるか"""
+    import numpy as np
+
+    a, b = max(0, int(y0) - RULE_MARGIN), min(ink.shape[0], int(np.ceil(y1)) + RULE_MARGIN)
+    xa, xb = max(0, int(x0)), min(ink.shape[1], int(np.ceil(x1)))
+    width = max(1, xb - xa)
+    return any(_longest_run(ink[y, xa:xb]) > LINE_SHARE * width for y in range(a, b) if ink[y, xa:xb].mean() > LINE_SHARE)
+
+
+def _column_of(x0: float, x1: float, cols: list) -> int:
+    cx = (x0 + x1) / 2
+    return max(range(len(cols)), key=lambda c: (_overlap(x0, x1, *cols[c]), -abs(cx - (cols[c][0] + cols[c][1]) / 2)))
+
+
+def line_bands(lines: list[tuple[str, list[float]]]) -> list[list[tuple[float, float, float, float, str]]]:
+    """文字の行（文字, 箱）→ 同じ高さに並ぶものの組（帯）の並び。上から。
+    帯の上下の範囲と、文字の行の高さの半分以上重なれば同じ帯"""
+    items = sorted(((b[1], b[3], b[0], b[2], t.strip()) for t, b in lines if t.strip()), key=lambda it: (it[0] + it[1]) / 2)
+    bands: list[list] = []
+    for it in items:
+        if bands:
+            top, bottom = min(b[0] for b in bands[-1]), max(b[1] for b in bands[-1])
+            if _overlap(it[0], it[1], top, bottom) >= 0.5 * (it[1] - it[0]):
+                bands[-1].append(it)
+                continue
+        bands.append([it])
+    return bands
+
+
+def _extents(band: list, cols: list) -> dict[int, tuple[float, float]]:
+    """帯の中の文字の、列ごとの左端・右端"""
+    out: dict[int, tuple[float, float]] = {}
+    for it in band:
+        c = _column_of(it[2], it[3], cols)
+        a, b = out.get(c, (it[2], it[3]))
+        out[c] = (min(a, it[2]), max(b, it[3]))
+    return out
+
+
+def _value_between(upper: list, lower: list, height: float) -> bool:
+    """2行に折り返した項目名の横に、値が2行の真ん中の高さで1つだけ書いてある（決算短信の
+    「事業の取得による支出／（取得時の…純額）」の横の「△12,113」）。値の真ん中が、上の項目名と下の項目名の
+    真ん中どうしの間にあり、どちらからも文字の高さの 1/4 以上離れている"""
+    labels_up = [(it[0] + it[1]) / 2 for it in upper if not VALUE.fullmatch(it[4])]
+    labels_low = [(it[0] + it[1]) / 2 for it in lower if not VALUE.fullmatch(it[4])]
+    values = [(it[0] + it[1]) / 2 for it in upper + lower if VALUE.fullmatch(it[4])]
+    if not labels_up or not labels_low or not values:
+        return False
+    a, b = max(labels_up) + 0.25 * height, min(labels_low) - 0.25 * height
+    return a < b and all(a < v < b for v in values)
+
+
+def _first_word_width(texts: list[str], width: float) -> float:
+    """下の行の最初の1語の幅（px）の見積もり。英数字なら空白までの語、日本語なら1字"""
+    text = " ".join(texts).strip()
+    if not text:
+        return 0.0
+    word = text.split()[0] if text[0].isascii() else text[0]
+    return width * len(word) / max(1, len(text))
+
+
+def _aligned(upper: tuple[float, float], lower: tuple[float, float], lower_texts: list[str], tolerance: float,
+             right_end: float, left_only: bool = False) -> bool:
+    """下の文字の行が、上の文字の行の折り返しの続きに見えるか（セルの中で折り返した文字は、セルの揃えでそろう）。
+    真ん中・右でそろうなら続き（left_only なら見ない。見出しの改行など）。
+    左でそろうときは、決算短信の同じ字下げの別の行（「四半期純利益」の下の「営業活動による…への調整」）と見分けるため、
+    幅が足りずに折り返したように見えるか（下の行が、上の行に下の行の最初の1語を足した長さを超えない）も見る。
+    right_end はその列の文字の右端の一番右"""
+    if not left_only and (abs(upper[1] - lower[1]) <= tolerance
+                          or abs((upper[0] + upper[1]) - (lower[0] + lower[1])) / 2 <= tolerance):
+        return True
+    if abs(upper[0] - lower[0]) > tolerance:
+        return False
+    lower_width = lower[1] - lower[0]
+    word = _first_word_width(lower_texts, lower_width)
+    if lower_width > (upper[1] - upper[0]) + word + tolerance:
+        return False
+    # left_only（上に値がある・別々の箱）なら、上の行に下の行の最初の1語を足すと列の右端（right_end）を超える
+    # （入りきらないから折り返した）ことも見る。決算短信の「その他の収益・費用計」の下の「金融収益・費用：」は超えない
+    return not left_only or upper[1] + word >= right_end - tolerance
+
+
+def rows_from_lines(lines: list[tuple[str, list[float]]], cols: list, ink, box_rows: list | None = None):
+    """文字の行から表の行を組む。返すのは (cells, rows)。
+
+    PaddleOCR のセルの検出は、行の間が狭く横線の無い表（決算短信など）で2行を1つのセルにまとめる。
+    そこで、同じ高さに並ぶ文字の行（帯）を1行ずつの候補にし、上の帯の続き（セルの中の折り返し）だけをつなぐ。
+    下の帯を上の帯の続きとみなす条件（全部）：
+      - 間に横線が無い
+      - 下の帯の文字は、どれも上の帯の同じ列に文字があり、左端がそろう（字下げが同じ）。値（数字・「－」）ではない
+      - すき間が狭い：同じセルの箱の中なら文字の高さの CONTINUE_GAP 倍以下。別々の箱なら WRAP_GAP 倍以下で、
+        しかも上の帯で文字のある列のどれかが、下の帯では空（折り返さなかったセル）
+    box_rows（セルの箱から作った行の範囲）が無いときは、どの帯も別々の箱にあるとみなす"""
+    import statistics
+
+    bands = line_bands(lines)
+    if not bands:
+        return [], []
+    height = statistics.median(it[1] - it[0] for band in bands for it in band)
+    x0, x1 = cols[0][0], cols[-1][1]
+    right_ends: dict[int, float] = {}  # 列ごとの、文字の右端の一番右
+    for band in bands:
+        for c, (_, b) in _extents(band, cols).items():
+            right_ends[c] = max(right_ends.get(c, b), b)
+
+    def box_row(band):
+        if not box_rows:
+            return None
+        top, bottom = min(b[0] for b in band), max(b[1] for b in band)
+        overlaps = [_overlap(top, bottom, *r) for r in box_rows]
+        best = max(range(len(box_rows)), key=lambda r: overlaps[r])
+        return best if overlaps[best] > 0 else None
+
+    groups: list[list[list]] = [[bands[0]]]
+    for band in bands[1:]:
+        upper = groups[-1][-1]
+        # 比べる相手は、今の行（つないだ帯の全部）の列ごとの一番下の文字の行
+        up_cols: dict[int, tuple[float, float]] = {}
+        for b in groups[-1]:
+            up_cols.update(_extents(b, cols))
+        low_cols = _extents(band, cols)
+        low_texts: dict[int, list[str]] = {}
+        for it in sorted(band, key=lambda it: it[2]):
+            low_texts.setdefault(_column_of(it[2], it[3], cols), []).append(it[4])
+        top, bottom = min(b[0] for b in band), max(b[1] for b in upper)
+        gap = top - bottom
+        tolerance = INDENT_TOLERANCE * height
+        # 上の帯に値がある（表の本体の行）なら、文字の右端・真ん中がたまたまそろっても続きとはみなさない
+        # （決算短信の「期末残高」と次の「資本剰余金」は、字下げと字数の違いで右端がそろう）
+        # ただし同じセルの箱の中で、上に値が無い（項目名・見出しだけ）なら、真ん中・右でそろうのも続きとみなす
+        same_box = box_rows is not None and box_row(band) is not None and box_row(band) == box_row(upper)
+        up_values = any(VALUE.fullmatch(it[4]) for b in groups[-1] for it in b) or not same_box
+        aligned = (not any(VALUE.fullmatch(it[4]) for it in band)
+                   and all(c in up_cols and _aligned(up_cols[c], low_cols[c], low_texts.get(c, []), tolerance, right_ends[c], left_only=up_values)
+                           for c in low_cols))  # fmt: skip
+        if _value_between(upper, band, height):
+            continued = gap <= CONTINUE_GAP * height
+        elif same_box:
+            continued = aligned and gap <= CONTINUE_GAP * height
+        else:
+            continued = aligned and gap <= WRAP_GAP * height and len(low_cols) < len(up_cols)
+        if continued and not _rule_between(ink, bottom, top, x0, x1):
+            groups[-1].append(band)
+        else:
+            groups.append([band])
+
+    cells, rows = [], []
+    for group in groups:
+        items = [it for band in group for it in band]
+        found: dict[int, list] = {}
+        for it in items:
+            found.setdefault(_column_of(it[2], it[3], cols), []).append((it[0], it[1], it[2], it[4]))
+        row = []
+        for c in range(len(cols)):
+            text = ""
+            for t in reading_order(found.get(c, [])):
+                text = join_wrapped(text, t)
+            row.append(text)
+        cells.append(row)
+        rows.append((min(it[0] for it in items), max(it[1] for it in items)))
+    return cells, rows
+
+# PaddleOCR の文字の認識は中国語と一緒に学習していて、日本語の字を中国の字形で返すことがある（決算短信で見たもの）
+GLYPHS = str.maketrans({"增": "増", "剩": "剰", "卻": "却", "產": "産", "壳": "売", "·": "・"})
+DASHES = {"一", "ー", "－", "−", "-", "―", "—"}  # 値の列で、これだけのセルは「—」（値なし）
+
+
+def clean_cells(cells: list[list[str]]) -> list[list[str]]:
+    """字形を日本語に直し、値の列（文字のあるセルの半分以上が数字）で「一」などだけのセルを「—」にする"""
+    cells = [[t.translate(GLYPHS) for t in row] for row in cells]
+    for c in range(len(cells[0]) if cells else 0):
+        texts = [row[c] for row in cells if row[c] and row[c] not in DASHES]
+        if texts and sum(bool(VALUE.fullmatch(t)) for t in texts) >= 0.5 * len(texts):
+            for row in cells:
+                if row[c] in DASHES:
+                    row[c] = "—"
+    return cells
+
+
+def tighten_rows(ink, rows: list, cols: list) -> list:
+    """文字の行の箱から作った行の範囲を、罫線を消した墨のある高さまで縮める。OCR の箱は上下に余白があり、
+    行の間が狭い表では隣の行の文字の墨まで入って、揃えの測り方（左右の余白）が狂う。墨が無ければそのまま"""
+    import numpy as np
+
+    x0, x1 = max(0, int(cols[0][0])), int(np.ceil(cols[-1][1]))
+    out = []
+    for top, bottom in rows:
+        a, b = max(0, int(top)), min(ink.shape[0], int(np.ceil(bottom)))
+        ys = np.flatnonzero(ink[a:b, x0:x1].sum(1) >= 2)
+        out.append((a + ys[0], a + ys[-1] + 1) if len(ys) else (top, bottom))
+    return out
+
+
+def value_aligns(ink, rows: list, cols: list, cells: list[list[str]], aligns: list[str]) -> list[str]:
+    """値の列（文字のあるセルの半分以上が数字）は、値のセルだけで揃えを決め直す。
+    決算短信の表は見出しが数字より広く真ん中に組まれていて、見出しまで入れると右揃えの数字の列が「真ん中」「左」になる。
+    値の文字数が全部同じ列は、値だけでは揃えが分からないので、元の答え（見出しも入れたもの）のまま"""
+    from image_table.predict import aligns as measure
+
+    out = list(aligns)
+    for c in range(len(cols)):
+        filled = [r for r in range(len(rows)) if cells[r][c]]
+        values = [r for r in filled if VALUE.fullmatch(cells[r][c]) and cells[r][c] not in DASHES]
+        if len(values) < 2 or len(values) < 0.5 * len(filled) or len({len(cells[r][c]) for r in values}) < 2:
+            continue
+        out[c] = measure(text_ink(ink), [rows[r] for r in values], [cols[c]])[0]
+    return out
+
+
 def merge_wrapped_rows(cells: list[list[str]], rows: list, row_rules: list[bool]):
     """セルの中で折り返した文字を、PaddleOCR が別の行に分けたものをつなぎ直す。
 
@@ -332,45 +572,59 @@ class PaddleTable:
 
     def element(self, image: Image.Image, bbox=(0.0, 0.0, 1.0, 1.0), reader=None) -> Element:
         """表の画像 → IRの表の要素。reader（EasyOCR の Reader）を渡すと、セルの中身は EasyOCR で読み直す"""
-        table = self.raw(image)
-        if table is None:
-            return Element(kind="table", bbox=bbox, label="table")
-        cells, placed = html_to_grid(table.get("pred_html") or "")
-        if not cells:
-            return Element(kind="table", bbox=bbox, label="table")
-        ink = ink_of(image)
-        ocr = table.get("table_ocr_pred") or {}
-        lines = list(zip(ocr.get("rec_texts", []), ocr.get("rec_boxes", [])))
-        boxes = table.get("cell_box_list", [])
-        matched = match_boxes(cells, placed, len(boxes))
-        spans = spans_from_boxes(matched, boxes, len(cells), len(cells[0]), text_ink(ink)) if matched else None
-        if spans is not None:
-            # 範囲の無い行・列（全部が空のセル）は除く
-            keep_r = [r for r, v in enumerate(spans[0]) if v is not None]
-            keep_c = [c for c, v in enumerate(spans[1]) if v is not None]
-            cells = [[cells[r][c] for c in keep_c] for r in keep_r]
-            spans = ([spans[0][r] for r in keep_r], [spans[1][c] for c in keep_c]) if keep_r and keep_c else None
-        if spans is None:
-            # セルの箱が td と対応しない（PaddleOCR が文字の行の箱をそのまま返したときなど）：OCR の行の箱から範囲を作る
-            # ただし文字の検出が隣のセルの文字を1行にまとめると列がくっつくので、列の数が HTML（空の列を除く）と
-            # 合わないときは使わず、HTML の文字のまま折り返しだけつなぎ直す（罫線・揃えは書かない）
-            spans = spans_from_lines(lines)
-            html_cells = drop_empty(cells)
-            if spans is None or not html_cells or len(spans[1]) != len(html_cells[0]):
-                dummy = [(0, 0)] * len(html_cells)
-                merged = merge_wrapped_rows(html_cells, dummy, [False] * (len(html_cells) + 1))[0] if html_cells else []
-                return Element(kind="table", bbox=bbox, cells=merged, label="table")
-        rows, cols = spans
-        if lines:
-            cells = assign_lines(lines, rows, cols)
+        return element_from_raw(image, self.raw(image), bbox=bbox, reader=reader)
+
+
+def element_from_raw(image: Image.Image, table: dict | None, bbox=(0.0, 0.0, 1.0, 1.0), reader=None) -> Element:
+    """PaddleOCR の結果（PaddleTable.raw）→ IRの表の要素。PaddleOCR を動かし直さずに試せるよう分けてある"""
+    if table is None:
+        return Element(kind="table", bbox=bbox, label="table")
+    cells, placed = html_to_grid(table.get("pred_html") or "")
+    if not cells:
+        return Element(kind="table", bbox=bbox, label="table")
+    ink = ink_of(image)
+    ocr = table.get("table_ocr_pred") or {}
+    lines = list(zip(ocr.get("rec_texts", []), ocr.get("rec_boxes", [])))
+    boxes = table.get("cell_box_list", [])
+    matched = match_boxes(cells, placed, len(boxes))
+    spans = spans_from_boxes(matched, boxes, len(cells), len(cells[0]), text_ink(ink)) if matched else None
+    if spans is not None:
+        # 範囲の無い行・列（全部が空のセル）は除く
+        keep_r = [r for r, v in enumerate(spans[0]) if v is not None]
+        keep_c = [c for c, v in enumerate(spans[1]) if v is not None]
+        cells = [[cells[r][c] for c in keep_c] for r in keep_r]
+        spans = ([spans[0][r] for r in keep_r], [spans[1][c] for c in keep_c]) if keep_r and keep_c else None
+    if spans is None and lines:
+        # セルの箱が td と対応しない（決算短信の表のように、PaddleOCR の HTML の行・列がずれるときなど）：
+        # HTML は使わず、セルの箱の位置から行・列を作る
+        spans = grid_from_boxes(boxes, lines)
+    if spans is None:
+        # セルの箱も使えない（PaddleOCR が文字の行の箱をそのまま返したときなど）：OCR の行の箱から範囲を作る
+        # ただし文字の検出が隣のセルの文字を1行にまとめると列がくっつくので、列の数が HTML（空の列を除く）と
+        # 合わないときは使わず、HTML の文字のまま返す（罫線・揃えは書かない）
+        spans = spans_from_lines(lines)
+        html_cells = drop_empty(cells)
+        if spans is None or not html_cells or len(spans[1]) != len(html_cells[0]):
+            return Element(kind="table", bbox=bbox, cells=clean_cells(html_cells), label="table")
+    rows, cols = spans
+    if lines:
+        cells, rows = rows_from_lines(lines, cols, ink, rows)
+        rows = tighten_rows(text_ink(ink), rows, cols)
+        # 文字が1つも入らなかった列（セルの箱が余分に作った列）は除く
+        keep = [c for c in range(len(cols)) if any(row[c] for row in cells)]
+        if keep and len(keep) < len(cols):
+            cells, cols = [[row[c] for c in keep] for row in cells], [cols[c] for c in keep]
+    else:
         cells, rows = merge_wrapped_rows(cells, rows, detect_rules(ink, rows, cols)[0])
-        # 揃えは列の中の文字の左端・右端で決める。範囲が文字ぴったりだと、端の薄い画素が範囲の外に出て
-        # どのセルも「列の幅いっぱい」に見えてしまうので、少し広げて渡す
-        el = element_from_spans(image, rows, shrink(cols, -ALIGN_MARGIN), bbox=bbox, reader=reader)
-        el.row_rules, el.col_rules = detect_rules(ink, rows, cols)
-        if reader is None:
-            el.cells = cells
-        return el
+    # 揃えは列の中の文字の左端・右端で決める。範囲が文字ぴったりだと、端の薄い画素が範囲の外に出て
+    # どのセルも「列の幅いっぱい」に見えてしまうので、少し広げて渡す
+    el = element_from_spans(image, rows, shrink(cols, -ALIGN_MARGIN), bbox=bbox, reader=reader)
+    el.row_rules, el.col_rules = detect_rules(ink, rows, cols)
+    if el.aligns and len(cells) == len(rows):
+        el.aligns = value_aligns(ink, rows, shrink(cols, -ALIGN_MARGIN), cells, el.aligns)
+    if reader is None:
+        el.cells = clean_cells(cells)
+    return el
 
 
 def main() -> None:
