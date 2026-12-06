@@ -8,7 +8,8 @@
   1. render.render_document: ランダムな文書のTeX → PDF → ページごとの正解ブロック（pt）
   2. ページごとに、解像度をランダムに選んで画像にする（正解の bbox も px に直す）
   3. augment.augment: style（clean / screenshot / photo）を選んで画像を崩す（bbox も一緒に動かす）
-  4. 画像と、正解のラベル付きIR（common/ir.py。unit="px"、label_source="auto"）を保存する
+  4. 画像と、正解のラベル付きIR（common/ir.py。unit="px"、label_source="auto"）を保存する。
+     画像の外にだけある箱（ページより長い表からはみ出した文字など）は正解に入れない
 
 出力:
     <out>/images/doc_000000_p1_v0.png   （JPEGの劣化を付けたものは .jpg）
@@ -54,6 +55,13 @@ def to_ir(image_name: str, width: int, height: int, blocks: list[TruthBlock], bo
     return IRDocument(source=image_name, extractor=NAME, pages=[Page(1, width, height, "px", elements)], params=params)
 
 
+def visible(box, width: int, height: int) -> bool:
+    """px の箱が画像の中に少しでも入っているか。ページより長い表のはみ出した部分のように、画像の外にだけある箱は
+    0〜1 に収めると上下（左右）が同じ値になり、正解のIRの検証で止まる（issue #56）"""
+    x0, y0, x1, y1 = normalize_bbox(box, width, height)
+    return x0 < x1 and y0 < y1
+
+
 def build_one(args: tuple[int, int, Path, int, dict[str, float], tuple[float, float]]) -> Counter | None:
     index, seed, out, variants, style_weights, dpi_range = args
     rng = random.Random(seed * 1_000_003 + index)
@@ -82,8 +90,12 @@ def build_one(args: tuple[int, int, Path, int, dict[str, float], tuple[float, fl
             cv2.imwrite(str(out / "images" / f"{stem}{suffix}"), cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR), options)
 
             height, width = result.image.shape[:2]
+            # 画像の外にだけある箱（ページより長い表からはみ出した文字など）は捨てる。画像の中に入っている箱は今までと同じ
+            kept = [(block, box) for block, box in zip(blocks, result.boxes) if visible(box, width, height)]
+            counts["dropped_blocks"] += len(blocks) - len(kept)
+            blocks = [block for block, _ in kept]
             params = {"doc": name, "page": page.page + 1, "variant": variant, "seed": seed, "dpi": round(dpi, 1), **result.params}
-            ir = to_ir(f"{stem}{suffix}", width, height, blocks, result.boxes, params)
+            ir = to_ir(f"{stem}{suffix}", width, height, blocks, [box for _, box in kept], params)
             problems = validate(ir)
             if problems:
                 raise ValueError(f"{stem}: 正解のIRに問題があります:\n" + "\n".join(problems))
@@ -131,6 +143,8 @@ def main() -> None:
     ok = [r for r in results if r is not None]
     total = sum(ok, Counter())
     print(f"{len(ok)}/{args.docs} 文書から {total['images']} 枚の画像を作成（コンパイル失敗 {args.docs - len(ok)}）")
+    if total["dropped_blocks"]:
+        print(f"画像の外にだけあるので捨てたブロック: {total['dropped_blocks']}")
     print("style ごとの枚数:", {k[6:]: v for k, v in sorted(total.items()) if k.startswith("style:")})
     print("ラベルごとのブロック数:", dict(sorted(((k[6:], v) for k, v in total.items() if k.startswith("label:")), key=lambda kv: -kv[1])))
 
