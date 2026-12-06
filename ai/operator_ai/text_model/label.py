@@ -1,9 +1,12 @@
 """
-ブロックのラベル（title / author / date / caption / heading / paragraph）と見出しレベルを決める。
+ブロックのラベル（title / author / date / other / caption / list / heading / paragraph）と見出しレベルを決める。
 
 決め方は image_rule_based（chihiro）の分類のルールを import して使い、文字の大きさと太字を画像から測った値に替える。
+  - other：ページの上下の端の中央にある、数字などの短い 1 行（ページ番号。is_page_number）
   - title・author・date：ページの上の、中央に置かれた短い行の並び（title_labels。rule_based の決めごとを import）
   - caption：「図1」「表2」「Figure 3」などで始まり、100 文字以内
+  - list：箇条書きの印（common/blocks.py の LIST_MARKER_PATTERNS と、OCR がよく読み違える印）で始まる行が 2 行以上。
+          または「・」「•」「–」などの記号の印で始まる 1 行（番号の印の 1 行は番号付きの見出しの決めごとに任せる）
   - heading：（文字の大きさが本文の 1.3 倍以上 または 太字）かつ 50 文字以内で、見出しの形をしている
              （1 行・文の終わり方をしていない・数字以外の文字が 2 つ以上・コードの記号が無い。looks_like_heading）。
              または、番号で始まる 1 行（「3 実験」「4.1 CPU の評価」）で、30 文字以内・文の終わり方をしていない
@@ -22,6 +25,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from common.blocks import LIST_MARKER_PATTERNS
 from image_rule_based.image_classifier import (
     CAPTION_MAX_CHARS,
     CAPTION_PATTERN,
@@ -46,6 +50,19 @@ LETTER_PATTERN = re.compile(r"[^\W\d_]")
 CODE_SYMBOL_PATTERN = re.compile(r"[=;{}<>]")
 LARGE_SENTENCE_END_PATTERN = re.compile(r"[。．、，,;:：]$")  # 大きい字の見出しでも文とみなす終わり方（「.」は略語があるので入れない）
 TITLE_MAX_LINES = 3  # 題名部分の候補にする箱の行の数の上限
+
+# 箇条書き。OCR は印をよく読み違える（val：「–」→「ー」「—」「-」、「•」→「e」「。」「°」「"」、「・」→「.」）
+JAPANESE = r"[぀-ヿ㐀-鿿]"
+OCR_DASH_PATTERN = re.compile(r"^[ー—–―\-−‐]+\s*(?=\S)")  # 後ろに空白が無くてもよい
+OCR_BULLET_PATTERN = re.compile(rf"^[e。°\"”“.]\s*(?={JAPANESE})")  # すぐ後ろが日本語のときだけ
+SYMBOL_MARKERS = ("dot", "bullet", "dash")  # 1 行だけでも箇条書きにする印（番号の印は除く）
+MIN_LIST_MARKER_LINES = 2
+
+# ページ番号（other）
+PAGE_NUMBER_PATTERN = re.compile(r"^[\s\-–—ー−‐]*([0-9A-Za-z]{1,4})[\s\-–—ー−‐]*$")  # 「3」「- 12 -」。数字の読み違い（n・ou）も入れる
+PAGE_TOP_EDGE = 0.08  # 箱の下端がこれより上
+PAGE_BOTTOM_EDGE = 0.85  # 箱の上端がこれより下
+PAGE_NUMBER_CENTER_TOLERANCE = 0.1  # 横の中央からのずれ
 
 
 def median(values: Sequence[float]) -> float | None:
@@ -79,6 +96,8 @@ def label_block(
 
     if CAPTION_PATTERN.match(text) and len(text) <= CAPTION_MAX_CHARS:
         return "caption", None
+    if is_list(text.split("\n")):
+        return "list", None
 
     # 大きい字は、切れ端と「。」「、」などで終わる文だけ除く（「ESQ.」で終わる見出し・見出しが 2 つくっついた箱を
     # 落とさないため）。太字だけのときは形の決めごとを全部かける
@@ -88,6 +107,56 @@ def label_block(
     if ((is_large or is_bold) and len(text) <= HEADING_MAX_CHARS) or is_numbered_heading(text):
         return "heading", heading_level(text)
     return "paragraph", None
+
+
+def list_marker(line: str) -> tuple[str, int] | None:
+    """行頭の箇条書きの印の (種類, 印の長さ)。common/blocks.py の印が先、次に OCR の読み違え（"dash"・"bullet"）"""
+    line = line.lstrip()
+    for pattern, name in LIST_MARKER_PATTERNS:
+        if match := pattern.match(line):
+            if name == "number" and line[match.end():match.end() + 1].isdigit():
+                return None  # 「10.4」「0.1データセット」は小数・節の番号で、印ではない（表の中の数字の行）
+            return name, match.end()
+    if match := OCR_DASH_PATTERN.match(line):
+        return "dash", match.end()
+    if match := OCR_BULLET_PATTERN.match(line):
+        return "bullet", match.end()
+    return None
+
+
+def is_list(rows: Sequence[str]) -> bool:
+    """印で始まる行が 2 行以上、または 1 行目が記号の印で始まる箱（2 行目以降の印は OCR が落とすことが多い。val）"""
+    rows = [row for row in rows if row.strip()]
+    if not rows:
+        return False
+    markers = [list_marker(row) for row in rows]
+    if sum(m is not None for m in markers) >= MIN_LIST_MARKER_LINES:
+        return True
+    return markers[0] is not None and markers[0][0] in SYMBOL_MARKERS
+
+
+def normalize_list_lines(lines: Sequence[str]) -> list[str]:
+    """読み違えた印を、common/blocks.py が項目の区切りに使う印に直す（「ー次に」→「– 次に」、「eさらに」→「• さらに」）。
+    正しい印・印の無い行（折り返し）はそのまま。行の数は変えない"""
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        if any(pattern.match(stripped) for pattern, _ in LIST_MARKER_PATTERNS) or (m := list_marker(stripped)) is None:
+            out.append(line)
+        else:
+            out.append(("– " if m[0] == "dash" else "• ") + stripped[m[1]:])
+    return out
+
+
+def is_page_number(text: str, box: Bbox) -> bool:
+    """ページの上下の端の、横の中央にある、数字などの短い 1 行か（val の other は全部ページ番号）"""
+    x0, y0, x1, y1 = box
+    return (
+        "\n" not in text.strip()
+        and PAGE_NUMBER_PATTERN.match(text.strip()) is not None
+        and abs((x0 + x1) / 2 - 0.5) <= PAGE_NUMBER_CENTER_TOLERANCE
+        and (y0 >= PAGE_BOTTOM_EDGE or y1 <= PAGE_TOP_EDGE)
+    )
 
 
 def title_labels(
