@@ -20,7 +20,7 @@ from operator_ai.bold_detector import judge
 from operator_ai.bold_detector.body import select_body
 from operator_ai.bold_detector.stroke import load_gray, measure
 from operator_ai.text_model.code import restore_indent
-from operator_ai.text_model.label import label_block, median, title_labels
+from operator_ai.text_model.label import is_page_number, label_block, median, normalize_list_lines, title_labels
 
 Bbox = tuple[float, float, float, float]
 
@@ -94,16 +94,20 @@ def read_text(image: str | Path | np.ndarray, blocks: Sequence[TextBlockLike]) -
                          [median(sizes[i]) for i in texts], body_height)  # fmt: skip
     title = {texts[k]: label for k, label in title.items()}
 
-    # 5. ラベルと見出しレベル
+    # 5. ラベルと見出しレベル。ページ番号（other）が先。箇条書きは読み違えた印を直す
     results = []
     for i, block in enumerate(blocks):
         lines = [line.text for line in block.lines]
         if block.code:
             results.append(TextResult(restore_indent(lines, line_boxes(block)), "code"))
+        elif is_page_number("\n".join(lines), tuple(block.bbox)):
+            results.append(TextResult(lines, "other", None, bold.get(i)))
         elif i in title:
             results.append(TextResult(lines, title[i], None, bold.get(i)))
         else:
             label, level = label_block(lines, median(sizes[i]), body_height, bold.get(i))
+            if label == "list":
+                lines = normalize_list_lines(lines)
             results.append(TextResult(lines, label, level, bold.get(i)))
     return results
 
