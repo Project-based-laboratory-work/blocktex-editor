@@ -8,7 +8,9 @@ import pytest
 
 from common.ir import load_ir, validate
 from image_dataset.augment import STYLES, augment, bend, crop, gaps, glare, motion_blur, random_corners, scale, shadow, viewer_frame, warp
-from image_dataset.build import DEFAULT_STYLE_WEIGHTS, build_one, parse_styles
+from image_dataset import build
+from image_dataset.build import DEFAULT_STYLE_WEIGHTS, build_one, parse_styles, visible
+from image_dataset.render import RenderedDocument, TruthBlock, TruthPage
 
 # 縦に並んだ3つのブロック（幅200 × 高さ300 の画像）
 BOXES = np.array([[20, 20, 180, 60], [20, 100, 180, 150], [20, 200, 120, 280]], dtype=float)
@@ -156,3 +158,32 @@ def test_build_one_writes_valid_truth(tmp_path: Path):
                 assert el.level in (1, 2, 3)
         labels |= {el.label for el in page.elements}
     assert {"heading", "paragraph"} <= labels
+
+
+def test_visible_only_rejects_boxes_entirely_outside():
+    assert visible((20, 20, 180, 60), 200, 300)
+    assert visible((20, 290, 180, 320), 200, 300)  # 下の端に少しでも掛かっていれば残す（今までと同じ）
+    assert not visible((20, 300, 180, 320), 200, 300)  # 画像の下にだけある
+    assert not visible((200, 20, 240, 60), 200, 300)  # 画像の右にだけある
+
+
+def test_build_one_drops_blocks_outside_the_page(tmp_path: Path, monkeypatch):
+    """issue #56：ページより長い表があると、はみ出した文字がページの下（画像の外）に置かれ、正解の検証で止まっていた"""
+    width, height = 595.3, 841.9
+    blocks = [
+        TruthBlock("paragraph", (75.7, 80.0, 500.0, 120.0), "本文", "text"),
+        TruthBlock("table", (75.7, 147.0, 369.0, 1205.6), "表", "table"),  # ページの外まで伸びる表
+        TruthBlock("other", (318.6, 845.0, 328.7, 855.0), "と", "text"),  # ページの下にだけある
+    ]
+    page = TruthPage(0, width, height, blocks)
+    monkeypatch.setattr(build, "render_document", lambda rng: RenderedDocument("", b"", [page]))
+    monkeypatch.setattr(build, "render_page", lambda pdf, page_no, dpi: np.full((round(height * dpi / 72), round(width * dpi / 72), 3), 255, np.uint8))
+    for sub in ["images", "truth", "tex"]:
+        (tmp_path / sub).mkdir()
+
+    counts = build_one((0, 0, tmp_path, 1, {"clean": 1}, (72, 72)))
+
+    assert counts["images"] == 1 and counts["dropped_blocks"] == 1
+    doc = load_ir(str(next((tmp_path / "truth").glob("*.ir.json"))))
+    assert validate(doc) == []
+    assert [el.label for el in doc.pages[0].elements] == ["paragraph", "table"]  # 画像に掛かっている表は残す
