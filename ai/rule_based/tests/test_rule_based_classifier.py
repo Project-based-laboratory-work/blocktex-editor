@@ -99,3 +99,34 @@ def test_description_list():
     one = TextBlock(page=1, text="Note that this holds.", bbox=(80.0, 300.0, 515.0, 310.0), font_size=10.0, font_name="CMR10", bold=False,
                     runs=[Run("Note", bold=True), Run(" that this holds.")])
     assert kinds(mincho_body(), one)["Note that this holds."] == "paragraph"
+
+
+def ratio_block(text: str, y0: float, y1: float, x0: float = 120.0, x1: float = 400.0, mono: float = 0.0, math: float = 0.0, size: float = 10.0) -> TextBlock:
+    return TextBlock(page=1, text=text, bbox=(x0, y0, x1, y1), font_size=size, font_name="CMR10", bold=False, mono_ratio=mono, math_ratio=math)
+
+
+def test_code_lines_and_line_numbers_become_one_code_block():
+    page = PageBlocks(page=1, width=WIDTH, height=HEIGHT, text_blocks=[
+        mincho_body(),
+        ratio_block("def area(w, h):", 300, 310, mono=1.0),
+        ratio_block("return w * h", 313, 323, mono=1.0),
+        ratio_block("1\n2", 300, 323, x0=100, x1=106, size=5.0),  # 左の行番号（等幅でない小さな数字）
+    ])
+    code = [b for b in classify_page(page) if b.kind == "code"]
+    assert len(code) == 1 and code[0].bbox == (100, 300, 400, 323)
+    assert code[0].text.startswith("1\n2") or "def area" in code[0].text
+
+
+def test_math_fragments_become_one_math_block():
+    page = PageBlocks(page=1, width=WIDTH, height=HEIGHT, text_blocks=[
+        mincho_body(),
+        ratio_block("F(x) = √y −", 300, 312, math=0.6),
+        ratio_block("1", 293, 299, x0=200, x1=204, size=6.0),  # 分子などの小さな断片（数式の書体でない数字）
+        ratio_block("g(t) dt −λk", 300, 312, x0=405, x1=480, math=0.7),
+    ])
+    kinds_ = [b.kind for b in classify_page(page)]
+    assert kinds_.count("math") == 1 and "paragraph" in kinds_  # 本文は段落のまま
+
+
+def test_inline_math_paragraph_stays_paragraph():
+    assert kinds(mincho_body(), ratio_block("長い段落の中に $x$ が少しある。" * 4, 300, 330, math=0.05))["長い段落の中に $x$ が少しある。" * 4] == "paragraph"

@@ -42,8 +42,10 @@ BOLD_FONT_PATTERN = re.compile(r"Bold|Black|Heavy|CMBX|CMB\d", re.IGNORECASE)
 # 明朝体が多いブロックの中のゴシック体は太字とみなす（本文がゴシック体の文書で全部を太字にしないため）
 GOTHIC_FONT_PATTERN = re.compile(r"Gothic|KakuGo|Kaku-Go|Meiryo|SansCJK|Sans-?JP|SourceHanSans", re.IGNORECASE)
 ITALIC_FONT_PATTERN = re.compile(r"Italic|Oblique|CMTI|CMSL", re.IGNORECASE)
-# 数式のフォント。斜体のフラグが立つが、文字の装飾ではないので斜体にしない
-MATH_FONT_PATTERN = re.compile(r"CMMI|CMSY|CMEX", re.IGNORECASE)
+# 数式のフォント。斜体のフラグが立つが、文字の装飾ではないので斜体にしない。分類器はこの書体の文字の割合で数式を見分ける
+MATH_FONT_PATTERN = re.compile(r"CMMI|CMSY|CMEX|LMMath|PazoMath|StandardSym|MSAM|MSBM", re.IGNORECASE)
+# 等幅のフォント（コード）。分類器はこの書体の文字の割合でコードを見分ける
+MONO_FONT_PATTERN = re.compile(r"Mono|CMTT|SFTT|Courier|NimbusMon|Inconsolata|txtt", re.IGNORECASE)
 # 下線とみなす横線の、ベースラインからの下がり幅の上限（文字サイズに対する比率）。
 # 下線は 0.3 程度、表の罫線（行の下の線）は 0.55 以上だった
 UNDERLINE_MAX_DROP = 0.45
@@ -102,6 +104,8 @@ class TextBlock:
     font_name: str
     bold: bool
     runs: list[Run] | None = None  # 文字の範囲ごとの装飾。装飾が1つも無いブロックは None
+    mono_ratio: float = 0.0  # 等幅の書体（MONO_FONT_PATTERN）の文字の割合（0〜1）
+    math_ratio: float = 0.0  # 数式の書体（MATH_FONT_PATTERN）の文字の割合（0〜1）
 
 
 @dataclass
@@ -251,6 +255,8 @@ def _extract_text_blocks(page: pymupdf.Page, page_no: int) -> list[TextBlock]:
         by_font: dict[tuple[float, str], int] = {}
         bold_chars = 0
         total_chars = 0
+        mono_chars = 0
+        math_chars = 0
         for span in spans:
             n_chars = len(span["chars"])
             key = (round(span["size"], 1), span["font"])
@@ -258,6 +264,10 @@ def _extract_text_blocks(page: pymupdf.Page, page_no: int) -> list[TextBlock]:
             total_chars += n_chars
             if "bold" in _span_marks(span, gothic_is_bold):
                 bold_chars += n_chars
+            if MONO_FONT_PATTERN.search(span["font"]):
+                mono_chars += n_chars
+            if MATH_FONT_PATTERN.search(span["font"]):
+                math_chars += n_chars
 
         font_size, font_name = max(by_font, key=lambda k: by_font[k])
 
@@ -270,6 +280,8 @@ def _extract_text_blocks(page: pymupdf.Page, page_no: int) -> list[TextBlock]:
                 font_name=font_name,
                 bold=bold_chars > total_chars / 2,
                 runs=_runs(chars),
+                mono_ratio=mono_chars / total_chars if total_chars else 0.0,
+                math_ratio=math_chars / total_chars if total_chars else 0.0,
             )
         )
     return blocks
@@ -305,7 +317,14 @@ def _join_blocks(prev: TextBlock, block: TextBlock) -> TextBlock:
         font_name=prev.font_name,
         bold=prev.bold and block.bold,
         runs=runs,
+        mono_ratio=_weighted(prev.mono_ratio, len(prev.text), block.mono_ratio, len(block.text)),
+        math_ratio=_weighted(prev.math_ratio, len(prev.text), block.math_ratio, len(block.text)),
     )
+
+
+def _weighted(a: float, wa: int, b: float, wb: int) -> float:
+    """2つの割合を、文字数の重みで平均する"""
+    return (a * wa + b * wb) / (wa + wb) if wa + wb else 0.0
 
 
 def _same_column(a: TextBlock, b: TextBlock) -> bool:

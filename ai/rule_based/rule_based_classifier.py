@@ -7,7 +7,8 @@
   3. 1ページ目の上の、中央に置かれた短い行の並び（\\maketitle）のうち、一番大きい文字を "title"、
      日付の形のものを "date"、それ以外を "author"（_title_blocks を参照）
   4. ページの一番下の数字だけのブロック（ページ番号）と、一番上の短い1行（ヘッダー）、目次を "other"（_page_furniture・_is_toc を参照）
-  5. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"、行頭の記号・番号（「• 」「1. 」「(a) 」）で始まるものと、
+  5. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"、等幅の書体の文字が多いものを "code"、
+     数式の書体の文字がある程度あるものを "math"（上下に続くもの、行番号・分数の数字などの小さな断片もまとめる。_merge_kind を参照）、行頭の記号・番号（「• 」「1. 」「(a) 」）で始まるものと、
      2行以上が太字の見出し語で始まるもの（description）を "list"
   6. 本文フォントサイズより明らかに大きい／太字で、短いものを "heading"。
      番号（「1.1 」）で始まる短い1行と、本文と違う書体（明朝・セリフの本文の中のゴシック・サンセリフ）の短い1行も "heading"
@@ -58,6 +59,14 @@ HEADER_MIN_GAP_RATIO = 0.8
 LIST_MARKER_PATTERN = re.compile(
     r"^\s*([•・◦▪*–—\x88]\s*\S|(-|\(\d+\)|\(?[a-z]\)|\d+[.)]|[a-z][.)])\s)", re.IGNORECASE
 )
+# コード: 等幅の書体の文字がこの割合以上のブロック。数式: 数式の書体（CMMI など）の文字がこの割合以上のブロック
+CODE_MIN_MONO_RATIO = 0.6
+MATH_MIN_RATIO = 0.25
+# コード・数式の上下に続くブロックをまとめるときの、縦と横の隙間の上限（本文の文字サイズに対する比率）。
+# コードは左の行番号も取り込むので横を広く、数式は分数の分子・分母・積分の上下の数字などの小さな断片（MATH_FRAGMENT_MAX_CHARS 以下）を取り込む
+CODE_MERGE_GAP = (1.0, 2.0)
+MATH_MERGE_GAP = (0.8, 1.0)
+MATH_FRAGMENT_MAX_CHARS = 12
 # description（見出し語のある箇条書き）。この数以上の行が、太字の短い語（見出し語）で始まるブロック
 DESCRIPTION_MIN_ITEMS = 2
 DESCRIPTION_TERM_MAX_CHARS = 20
@@ -73,7 +82,7 @@ DATE_PATTERN = re.compile(
 @dataclass
 class ClassifiedBlock:
     page: int
-    kind: str  # "title" | "author" | "date" | "heading" | "paragraph" | "list" | "table" | "figure" | "caption" | "other"
+    kind: str  # "title" | "author" | "date" | "heading" | "paragraph" | "list" | "code" | "math" | "table" | "figure" | "caption" | "other"
     bbox: Bbox
     text: str | None
 
@@ -126,6 +135,50 @@ def _is_description(block: TextBlock) -> bool:
         if line_start and run.bold and len(run.text.strip()) <= DESCRIPTION_TERM_MAX_CHARS and k + 1 < len(runs) and not runs[k + 1].bold:
             items += 1
     return items >= DESCRIPTION_MIN_ITEMS
+
+
+def _near(a: Bbox, b: Bbox, v_gap: float, h_gap: float) -> bool:
+    """2つの枠の、縦と横の隙間がどちらも上限以下か（重なっていれば隙間は0以下）"""
+    h = max(a[0], b[0]) - min(a[2], b[2])
+    v = max(a[1], b[1]) - min(a[3], b[3])
+    return h <= h_gap and v <= v_gap
+
+
+def _combine(a: ClassifiedBlock, b: ClassifiedBlock, kind: str) -> ClassifiedBlock:
+    """2つのブロックを1つにする。文字は上から（同じ高さなら左から）の順につなぐ"""
+    first, second = sorted((a, b), key=lambda c: (round(c.bbox[1]), c.bbox[0]))
+    text = "\n".join(t for t in (first.text, second.text) if t)
+    bbox = (min(a.bbox[0], b.bbox[0]), min(a.bbox[1], b.bbox[1]), max(a.bbox[2], b.bbox[2]), max(a.bbox[3], b.bbox[3]))
+    return ClassifiedBlock(a.page, kind, bbox, text)
+
+
+def _merge_kind(results: list[ClassifiedBlock], kind: str, gaps: tuple[float, float], absorb) -> list[ClassifiedBlock]:
+    """kind のブロックで上下・左右に近いものを1つにまとめ、近くにある absorb(ブロック) が真の段落も取り込む。
+    抽出はコードを1行ずつ、数式を分数の分子・分母などの断片に分けて取り出すため"""
+    v_gap, h_gap = gaps
+    groups = [r for r in results if r.kind == kind]
+    others = [r for r in results if r.kind != kind]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(groups)):
+            j = next((j for j in range(i + 1, len(groups)) if _near(groups[i].bbox, groups[j].bbox, v_gap, h_gap)), None)
+            if j is not None:
+                groups[i] = _combine(groups[i], groups.pop(j), kind)
+                changed = True
+                break
+        if changed:
+            continue
+        for o in others:
+            if o.kind != "paragraph" or not absorb(o):
+                continue
+            i = next((i for i, g in enumerate(groups) if _near(g.bbox, o.bbox, v_gap, h_gap)), None)
+            if i is not None:
+                groups[i] = _combine(groups[i], o, kind)
+                others.remove(o)
+                changed = True
+                break
+    return others + groups
 
 
 def _column_of(bbox: Bbox, page_width: float) -> int:
@@ -270,6 +323,10 @@ def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
 
         if CAPTION_PATTERN.match(block.text) and len(block.text) <= CAPTION_MAX_CHARS:
             kind = "caption"
+        elif block.mono_ratio >= CODE_MIN_MONO_RATIO:
+            kind = "code"
+        elif block.math_ratio >= MATH_MIN_RATIO:
+            kind = "math"
         elif LIST_MARKER_PATTERN.match(block.text) or _is_description(block):
             kind = "list"
         elif ((is_large or block.bold) and is_short) or _looks_like_heading_line(block, body_is_sans):
@@ -278,6 +335,11 @@ def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
             kind = "paragraph"
         
         results.append(ClassifiedBlock(page.page, kind, block.bbox, block.text))
+
+    is_line_number = lambda b: b.text is not None and b.text.replace("\n", "").strip().isdigit()
+    is_fragment = lambda b: b.text is not None and len("".join(b.text.split())) <= MATH_FRAGMENT_MAX_CHARS
+    results = _merge_kind(results, "code", (body_size * CODE_MERGE_GAP[0], body_size * CODE_MERGE_GAP[1]), is_line_number)
+    results = _merge_kind(results, "math", (body_size * MATH_MERGE_GAP[0], body_size * MATH_MERGE_GAP[1]), is_fragment)
     return _sort_reading_order(results, page.width)
 
 
