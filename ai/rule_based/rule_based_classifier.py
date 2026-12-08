@@ -6,9 +6,10 @@
   2. 図として検出された領域と重なるテキストは "figure" として扱う
   3. 1ページ目の上の、中央に置かれた短い行の並び（\\maketitle）のうち、一番大きい文字を "title"、
      日付の形のものを "date"、それ以外を "author"（_title_blocks を参照）
-  4. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"
-  5. 本文フォントサイズより明らかに大きい／太字で、短いものを "heading"
-  6. それ以外を "paragraph"
+  4. ページの一番下の数字だけのブロック（ページ番号）と、一番上の短い1行（ヘッダー）、目次を "other"（_page_furniture・_is_toc を参照）
+  5. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"
+  6. 本文フォントサイズより明らかに大きい／太字で、短いものを "heading"
+  7. それ以外を "paragraph"
 
 本文フォントサイズは、ページ内で最も多く使われているフォントサイズ（最頻値）を採用する。
 分類後のブロックは、2段組みを考慮した読み順（段をまたぐブロックで区切り、左の段→右の段）に並べる。
@@ -34,6 +35,20 @@ TITLE_CENTER_TOLERANCE = 0.05
 TITLE_MAX_WIDTH_RATIO = 0.7
 # タイトル部分の行どうしの間の上限（タイトルの文字サイズに対する比率）。離れた行（中央揃えの見出しなど）を含めないため
 TITLE_MAX_GAP_RATIO = 2.0
+# ページ番号・ヘッダー（"other"）とみなす条件。ページ番号はページの下からこの割合の帯、ヘッダーは上からこの割合の帯にあること
+PAGE_NUMBER_BAND = 0.2
+HEADER_BAND = 0.15
+PAGE_NUMBER_PATTERN = re.compile(r"^[-–—]?\s*(\d+|[ivxlcdm]+)\s*[-–—]?$|^\d+\s*/\s*\d+$", re.IGNORECASE)
+# ヘッダーは短い1行で、本文より大きくない文字。すぐ下のブロックとの間が、本文の文字サイズのこの倍率以上空いていること
+# （ページの頭に来た、前のページから続く段落の最後の1行などと区別するため）
+HEADER_MAX_CHARS = 60
+HEADER_MAX_SIZE_RATIO = 1.15
+HEADER_MIN_GAP_RATIO = 0.8
+# ヘッダーにしないもの。2段組のページでは、段の一番上のキャプションや箇条書きの1行も「ページの一番上の短い1行」になるため
+LIST_MARKER_PATTERN = re.compile(r"^\s*([•・◦▪*\-–—]|\(\d+\)|\d+[.)]|[a-z][.)])\s", re.IGNORECASE)
+# 目次。見出し（「目次」「Contents」）か、点線（リーダー）で項目とページ番号をつないだ行の並び
+TOC_TITLES = {"目次", "contents", "table of contents"}
+TOC_LEADER_PATTERN = re.compile(r"(\.\s?){4,}|・{3,}|…{2,}")
 DATE_PATTERN = re.compile(
     r"\d{4}\s*年|\d{4}[/.\-]\d{1,2}[/.\-]\d{1,2}|(令和|平成|昭和)\s*(\d+|元)\s*年"
     r"|(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d"
@@ -43,7 +58,7 @@ DATE_PATTERN = re.compile(
 @dataclass
 class ClassifiedBlock:
     page: int
-    kind: str  # "title" | "author" | "date" | "heading" | "paragraph" | "table" | "figure" | "caption"
+    kind: str  # "title" | "author" | "date" | "heading" | "paragraph" | "table" | "figure" | "caption" | "other"
     bbox: Bbox
     text: str | None
 
@@ -134,6 +149,55 @@ def _title_blocks(page: PageBlocks, text_blocks: list[TextBlock], body_size: flo
     return labels
 
 
+def _page_furniture(page: PageBlocks, text_blocks: list[TextBlock], body_size: float, skip: set[int]) -> set[int]:
+    """
+    ページ番号とヘッダー（本文の外に置かれるもの）のブロックの id を返す。skip（タイトルなど）は候補にしない。
+    - ページ番号: ページの一番下のブロックで、数字だけ（「- 3 -」「3 / 10」「iii」も）。下の PAGE_NUMBER_BAND の帯にある
+    - ヘッダー: ページの一番上のブロックで、短い1行・本文より大きくない文字。上の HEADER_BAND の帯にあり、すぐ下のブロックと間が空いている
+    一番下・一番上は、表・図も含めたページの全部のブロックの中で見る
+    """
+    others = [t.bbox for t in page.table_blocks] + [f.bbox for f in page.figure_blocks]
+    candidates = [b for b in text_blocks if id(b) not in skip]
+    found: set[int] = set()
+    if not candidates:
+        return found
+
+    bottom = max(candidates, key=lambda b: b.bbox[3])
+    below_all = all(bottom.bbox[1] >= o[3] for o in others) and all(
+        b is bottom or bottom.bbox[1] >= b.bbox[3] for b in text_blocks
+    )
+    if below_all and bottom.bbox[1] >= page.height * (1 - PAGE_NUMBER_BAND) and PAGE_NUMBER_PATTERN.match(bottom.text.strip()):
+        found.add(id(bottom))
+
+    top = min(candidates, key=lambda b: b.bbox[1])
+    rest = [b.bbox for b in text_blocks if b is not top] + others
+    above_all = all(top.bbox[3] <= r[1] for r in rest)
+    gap = min((r[1] - top.bbox[3] for r in rest), default=page.height)
+    is_header = (
+        above_all
+        and not CAPTION_PATTERN.match(top.text)
+        and not LIST_MARKER_PATTERN.match(top.text)
+        and top.bbox[3] <= page.height * HEADER_BAND
+        and "\n" not in top.text
+        and len(top.text) <= HEADER_MAX_CHARS
+        and top.font_size <= body_size * HEADER_MAX_SIZE_RATIO
+        and gap >= body_size * HEADER_MIN_GAP_RATIO
+    )
+    if is_header and id(top) not in found:
+        found.add(id(top))
+    return found
+
+
+def _is_toc(block: TextBlock) -> bool:
+    """目次のブロックか。見出し（「目次」「Contents」）だけのものか、半分以上の行が点線（リーダー）を持つもの"""
+    lines = [line.strip() for line in block.text.split("\n") if line.strip()]
+    if not lines:
+        return False
+    if lines[0].lower() in TOC_TITLES:
+        return True
+    return sum(bool(TOC_LEADER_PATTERN.search(line)) for line in lines) * 2 >= len(lines)
+
+
 def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
     absorbed_bboxes = [t.bbox for t in page.table_blocks] + [f.bbox for f in page.figure_blocks]
     body_size = _body_font_size(page.text_blocks)
@@ -147,10 +211,14 @@ def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
         if not any(_overlap_ratio(block.bbox, absorbed) >= OVERLAP_RATIO_THRESHOLD for absorbed in absorbed_bboxes)
     ]
     title_labels = _title_blocks(page, text_blocks, body_size)
+    furniture = _page_furniture(page, text_blocks, body_size, set(title_labels))
 
     for block in text_blocks:
         if id(block) in title_labels:
             results.append(ClassifiedBlock(page.page, title_labels[id(block)], block.bbox, block.text))
+            continue
+        if id(block) in furniture or _is_toc(block):
+            results.append(ClassifiedBlock(page.page, "other", block.bbox, block.text))
             continue
 
         is_large = block.font_size >= body_size * HEADING_SIZE_RATIO
