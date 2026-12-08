@@ -46,7 +46,7 @@ def test_header_needs_gap_and_short_line():
     # 2段組の段の一番上のキャプション・箇条書きはヘッダーにしない
     table = TableBlock(page=1, bbox=(80.0, 80.0, 280.0, 160.0))
     assert kinds(block("表1 結果", 50, 60, x1=280), block(BODY, 200, 230), tables=[table])["表1 結果"] == "caption"
-    assert kinds(block("• 項目です", 50, 60), block(BODY, 90, 120))["• 項目です"] == "paragraph"
+    assert kinds(block("• 項目です", 50, 60), block(BODY, 90, 120))["• 項目です"] == "list"
 
 
 def test_table_of_contents_is_other():
@@ -65,7 +65,7 @@ def test_numbered_line_is_heading_even_when_not_large():
     assert result["2.0.1 Method"] == "heading" and result["1.1 考察"] == "heading"
     # 番号付きの箇条書き（「1. 」）と、番号で始まる文は見出しにしない
     result = kinds(mincho_body(), block("1. 項目です", 300, 310), block("3 件の文書を評価した。", 330, 340))
-    assert result["1. 項目です"] == "paragraph" and result["3 件の文書を評価した。"] == "paragraph"
+    assert result["1. 項目です"] == "list" and result["3 件の文書を評価した。"] == "paragraph"
 
 
 def test_sans_line_in_serif_body_is_heading():
@@ -78,3 +78,24 @@ def test_sans_line_in_serif_body_is_heading():
 
 def test_numbered_heading_at_top_is_not_header():
     assert kinds(block("1.1 考察", 40, 50), block(BODY, 90, 120))["1.1 考察"] == "heading"
+
+
+def test_list_markers():
+    for text in ("• 一つ目の項目。\n• 二つ目の項目。", "•詰めて取り出された項目。", "1. First item.\n2. Second item.", "(a) 項目です。", "– dash item"):
+        assert kinds(mincho_body(), block(text, 300, 320))[text] == "list"
+    # 数（「1.5」「-3」）で始まる文は箇条書きにしない
+    for text in ("1.5 倍に増えた。", "-3 度まで下がった。"):
+        assert kinds(mincho_body(), block(text, 300, 320))[text] == "paragraph"
+
+
+def test_description_list():
+    from common.ir import Run
+
+    text = "Time The document compares each block.\nCount The method improves the result."
+    runs = [Run("Time", bold=True), Run(" The document compares each block.\n"), Run("Count", bold=True), Run(" The method improves the result.")]
+    description = TextBlock(page=1, text=text, bbox=(80.0, 300.0, 515.0, 320.0), font_size=10.0, font_name="CMR10", bold=False, runs=runs)
+    assert kinds(mincho_body(), description)[text] == "list"
+    # 太字で始まる行が1つだけの段落は箇条書きにしない
+    one = TextBlock(page=1, text="Note that this holds.", bbox=(80.0, 300.0, 515.0, 310.0), font_size=10.0, font_name="CMR10", bold=False,
+                    runs=[Run("Note", bold=True), Run(" that this holds.")])
+    assert kinds(mincho_body(), one)["Note that this holds."] == "paragraph"

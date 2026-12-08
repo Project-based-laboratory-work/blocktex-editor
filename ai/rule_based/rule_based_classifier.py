@@ -7,7 +7,8 @@
   3. 1ページ目の上の、中央に置かれた短い行の並び（\\maketitle）のうち、一番大きい文字を "title"、
      日付の形のものを "date"、それ以外を "author"（_title_blocks を参照）
   4. ページの一番下の数字だけのブロック（ページ番号）と、一番上の短い1行（ヘッダー）、目次を "other"（_page_furniture・_is_toc を参照）
-  5. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"
+  5. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"、行頭の記号・番号（「• 」「1. 」「(a) 」）で始まるものと、
+     2行以上が太字の見出し語で始まるもの（description）を "list"
   6. 本文フォントサイズより明らかに大きい／太字で、短いものを "heading"。
      番号（「1.1 」）で始まる短い1行と、本文と違う書体（明朝・セリフの本文の中のゴシック・サンセリフ）の短い1行も "heading"
   7. それ以外を "paragraph"
@@ -51,8 +52,15 @@ PAGE_NUMBER_PATTERN = re.compile(r"^[-–—]?\s*(\d+|[ivxlcdm]+)\s*[-–—]?$|
 HEADER_MAX_CHARS = 60
 HEADER_MAX_SIZE_RATIO = 1.15
 HEADER_MIN_GAP_RATIO = 0.8
-# ヘッダーにしないもの。2段組のページでは、段の一番上のキャプションや箇条書きの1行も「ページの一番上の短い1行」になるため
-LIST_MARKER_PATTERN = re.compile(r"^\s*([•・◦▪*\-–—]|\(\d+\)|\d+[.)]|[a-z][.)])\s", re.IGNORECASE)
+# 箇条書きの行頭の記号・番号。ヘッダーにもしない（2段組のページでは、段の一番上の箇条書きの1行も「ページの一番上の短い1行」になる）。
+# \x88 は、書体によって TeX の \textbullet（•）が取り出される文字。記号は後ろの空白が無くてもよい（「•結果」と詰めて取り出されることがある）。
+# 番号と「-」は、数（「1.5」「-3」）と区別するため後ろに空白が要る
+LIST_MARKER_PATTERN = re.compile(
+    r"^\s*([•・◦▪*–—\x88]\s*\S|(-|\(\d+\)|\(?[a-z]\)|\d+[.)]|[a-z][.)])\s)", re.IGNORECASE
+)
+# description（見出し語のある箇条書き）。この数以上の行が、太字の短い語（見出し語）で始まるブロック
+DESCRIPTION_MIN_ITEMS = 2
+DESCRIPTION_TERM_MAX_CHARS = 20
 # 目次。見出し（「目次」「Contents」）か、点線（リーダー）で項目とページ番号をつないだ行の並び
 TOC_TITLES = {"目次", "contents", "table of contents"}
 TOC_LEADER_PATTERN = re.compile(r"(\.\s?){4,}|・{3,}|…{2,}")
@@ -65,7 +73,7 @@ DATE_PATTERN = re.compile(
 @dataclass
 class ClassifiedBlock:
     page: int
-    kind: str  # "title" | "author" | "date" | "heading" | "paragraph" | "table" | "figure" | "caption" | "other"
+    kind: str  # "title" | "author" | "date" | "heading" | "paragraph" | "list" | "table" | "figure" | "caption" | "other"
     bbox: Bbox
     text: str | None
 
@@ -107,6 +115,17 @@ def _looks_like_heading_line(block: TextBlock, body_is_sans: bool) -> bool:
     if "\n" in text or len(text) > HEADING_MAX_CHARS or SENTENCE_END_PATTERN.search(text):
         return False
     return bool(HEADING_NUMBER_PATTERN.match(text)) or (not body_is_sans and bool(SANS_FONT_PATTERN.search(block.font_name)))
+
+
+def _is_description(block: TextBlock) -> bool:
+    """description の箇条書きか。DESCRIPTION_MIN_ITEMS 以上の行が、太字の短い語（見出し語）で始まり、そのあとに太字でない文字が続く"""
+    runs = block.runs or []
+    items = 0
+    for k, run in enumerate(runs):
+        line_start = k == 0 or runs[k - 1].text.endswith("\n")
+        if line_start and run.bold and len(run.text.strip()) <= DESCRIPTION_TERM_MAX_CHARS and k + 1 < len(runs) and not runs[k + 1].bold:
+            items += 1
+    return items >= DESCRIPTION_MIN_ITEMS
 
 
 def _column_of(bbox: Bbox, page_width: float) -> int:
@@ -251,6 +270,8 @@ def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
 
         if CAPTION_PATTERN.match(block.text) and len(block.text) <= CAPTION_MAX_CHARS:
             kind = "caption"
+        elif LIST_MARKER_PATTERN.match(block.text) or _is_description(block):
+            kind = "list"
         elif ((is_large or block.bold) and is_short) or _looks_like_heading_line(block, body_is_sans):
             kind = "heading"
         else:
