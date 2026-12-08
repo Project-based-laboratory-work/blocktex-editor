@@ -1,0 +1,55 @@
+"""rule_based_classifier のページ番号・ヘッダー・目次（"other"）の判定。PDF は使わず、ブロックを手で並べて確かめる。"""
+
+from rule_based.pdf_extract import PageBlocks, TableBlock, TextBlock
+from rule_based.rule_based_classifier import classify_page
+
+WIDTH, HEIGHT = 595.0, 842.0
+
+
+def block(text: str, y0: float, y1: float, x0: float = 80.0, x1: float = 515.0, size: float = 10.0) -> TextBlock:
+    return TextBlock(page=1, text=text, bbox=(x0, y0, x1, y1), font_size=size, font_name="Mincho", bold=False)
+
+
+def kinds(*blocks: TextBlock, tables: list[TableBlock] | None = None) -> dict[str, str]:
+    page = PageBlocks(page=1, width=WIDTH, height=HEIGHT, text_blocks=list(blocks), table_blocks=tables or [])
+    return {b.text: b.kind for b in classify_page(page) if b.text}
+
+
+BODY = "本文の段落です。" * 8 + "\n" + "二行目も本文です。" * 4
+
+
+def test_page_number_and_header_are_other():
+    result = kinds(
+        block("評価用の文書", 40, 50, x0=440),  # ページの上の右寄せの1行
+        block(BODY, 90, 120),
+        block("3", 790, 800, x0=290, x1=300),  # ページの下の数字だけ
+    )
+    assert result == {"評価用の文書": "other", BODY: "paragraph", "3": "other"}
+
+
+def test_page_number_forms():
+    for number in ("- 3 -", "iv", "3 / 10"):
+        assert kinds(block(BODY, 90, 120), block(number, 790, 800, x0=280, x1=320))[number] == "other"
+
+
+def test_not_other_when_not_outermost_or_not_number():
+    # 数字だけでも、本文より上にあれば（表の数値などが段落になったもの）ページ番号にしない
+    result = kinds(block(BODY, 90, 120), block("42", 700, 710), block("最後の段落の一行。", 760, 770))
+    assert result["42"] == "paragraph"
+    # 一番下でも数字でなければページ番号にしない
+    assert kinds(block(BODY, 90, 120), block("おわり", 790, 800))["おわり"] == "paragraph"
+
+
+def test_header_needs_gap_and_short_line():
+    # 前のページから続く段落の最後の1行（すぐ下に次の段落が続く）はヘッダーにしない
+    assert kinds(block("続きの一行。", 60, 70), block(BODY, 72, 100))["続きの一行。"] == "paragraph"
+    # 2段組の段の一番上のキャプション・箇条書きはヘッダーにしない
+    table = TableBlock(page=1, bbox=(80.0, 80.0, 280.0, 160.0))
+    assert kinds(block("表1 結果", 50, 60, x1=280), block(BODY, 200, 230), tables=[table])["表1 結果"] == "caption"
+    assert kinds(block("• 項目です", 50, 60), block(BODY, 90, 120))["• 項目です"] == "paragraph"
+
+
+def test_table_of_contents_is_other():
+    toc = "Contents\n1 Introduction . . . . . . . . 1\n2 Method . . . . . . . . . . 2"
+    result = kinds(block("目次", 100, 115, size=14), block(toc, 130, 170), block(BODY, 200, 230))
+    assert result["目次"] == "other" and result[toc] == "other" and result[BODY] == "paragraph"
