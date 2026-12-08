@@ -8,7 +8,8 @@
      日付の形のものを "date"、それ以外を "author"（_title_blocks を参照）
   4. ページの一番下の数字だけのブロック（ページ番号）と、一番上の短い1行（ヘッダー）、目次を "other"（_page_furniture・_is_toc を参照）
   5. 残ったテキストのうち、「図1」「Table 2」などで始まるものを "caption"
-  6. 本文フォントサイズより明らかに大きい／太字で、短いものを "heading"
+  6. 本文フォントサイズより明らかに大きい／太字で、短いものを "heading"。
+     番号（「1.1 」）で始まる短い1行と、本文と違う書体（明朝・セリフの本文の中のゴシック・サンセリフ）の短い1行も "heading"
   7. それ以外を "paragraph"
 
 本文フォントサイズは、ページ内で最も多く使われているフォントサイズ（最頻値）を採用する。
@@ -26,6 +27,12 @@ Bbox = tuple[float, float, float, float]
 
 HEADING_SIZE_RATIO = 1.3  # 本文フォントサイズの何倍から見出しとみなすか
 HEADING_MAX_CHARS = 50
+# 見出しの番号（「1 」「1.1 」「2.0.1 」）。「1. 」（番号付きの箇条書き）は含めない
+HEADING_NUMBER_PATTERN = re.compile(r"^\d+(\.\d+)*\s+\S")
+# ゴシック体・サンセリフの書体の名前。jsarticle などは見出しを太字ではなくゴシック体（欧文はサンセリフ）で組む
+SANS_FONT_PATTERN = re.compile(r"Gothic|Sans|CMSS|Helvetica|Arial|NimbusSan|Meiryo|Kaku", re.IGNORECASE)
+# 文の終わり。見出しは文で終わらない
+SENTENCE_END_PATTERN = re.compile(r"[。．.!?！？]$")
 OVERLAP_RATIO_THRESHOLD = 0.5  # テキストbboxの何割が表/図と重なったら吸収するか
 CAPTION_MAX_CHARS = 100
 CAPTION_PATTERN = re.compile(r"(図|表|Figure|Fig\.|Table)\s*\d+([.\-]\d+)*")
@@ -84,6 +91,22 @@ def _body_font_size(text_blocks: list[TextBlock]) -> float:
     for block in text_blocks:
         counts[block.font_size] = counts.get(block.font_size, 0) + len(block.text)
     return max(counts, key=lambda size: counts[size])
+
+
+def _body_font_name(text_blocks: list[TextBlock]) -> str:
+    """ページの本文の書体（文字数で一番多い書体）"""
+    counts: dict[str, int] = {}
+    for block in text_blocks:
+        counts[block.font_name] = counts.get(block.font_name, 0) + len(block.text)
+    return max(counts, key=lambda name: counts[name]) if counts else ""
+
+
+def _looks_like_heading_line(block: TextBlock, body_is_sans: bool) -> bool:
+    """文字の大きさ・太字のほかに、見出しらしい短い1行か。番号で始まるか、本文と違う書体（ゴシック・サンセリフ）で組まれている"""
+    text = block.text.strip()
+    if "\n" in text or len(text) > HEADING_MAX_CHARS or SENTENCE_END_PATTERN.search(text):
+        return False
+    return bool(HEADING_NUMBER_PATTERN.match(text)) or (not body_is_sans and bool(SANS_FONT_PATTERN.search(block.font_name)))
 
 
 def _column_of(bbox: Bbox, page_width: float) -> int:
@@ -177,6 +200,7 @@ def _page_furniture(page: PageBlocks, text_blocks: list[TextBlock], body_size: f
         above_all
         and not CAPTION_PATTERN.match(top.text)
         and not LIST_MARKER_PATTERN.match(top.text)
+        and not HEADING_NUMBER_PATTERN.match(top.text)  # ページの一番上に来た、番号付きの見出し
         and top.bbox[3] <= page.height * HEADER_BAND
         and "\n" not in top.text
         and len(top.text) <= HEADER_MAX_CHARS
@@ -201,6 +225,7 @@ def _is_toc(block: TextBlock) -> bool:
 def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
     absorbed_bboxes = [t.bbox for t in page.table_blocks] + [f.bbox for f in page.figure_blocks]
     body_size = _body_font_size(page.text_blocks)
+    body_is_sans = bool(SANS_FONT_PATTERN.search(_body_font_name(page.text_blocks)))
 
     results = [ClassifiedBlock(page.page, "table", t.bbox, None) for t in page.table_blocks]
     results += [ClassifiedBlock(page.page, "figure", f.bbox, None) for f in page.figure_blocks]
@@ -226,7 +251,7 @@ def classify_page(page: PageBlocks) -> list[ClassifiedBlock]:
 
         if CAPTION_PATTERN.match(block.text) and len(block.text) <= CAPTION_MAX_CHARS:
             kind = "caption"
-        elif (is_large or block.bold) and is_short:
+        elif ((is_large or block.bold) and is_short) or _looks_like_heading_line(block, body_is_sans):
             kind = "heading"
         else:
             kind = "paragraph"

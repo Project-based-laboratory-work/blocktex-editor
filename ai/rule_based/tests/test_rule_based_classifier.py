@@ -53,3 +53,28 @@ def test_table_of_contents_is_other():
     toc = "Contents\n1 Introduction . . . . . . . . 1\n2 Method . . . . . . . . . . 2"
     result = kinds(block("目次", 100, 115, size=14), block(toc, 130, 170), block(BODY, 200, 230))
     assert result["目次"] == "other" and result[toc] == "other" and result[BODY] == "paragraph"
+
+
+def mincho_body() -> TextBlock:
+    """ページの上にある本文（見出しの候補がページの一番上のヘッダーにならないように）"""
+    return TextBlock(page=1, text=BODY * 3, bbox=(80.0, 60.0, 515.0, 160.0), font_size=10.0, font_name="Ryumin-Light", bold=False)
+
+
+def test_numbered_line_is_heading_even_when_not_large():
+    result = kinds(mincho_body(), block("2.0.1 Method", 300, 310), block("1.1 考察", 330, 340))
+    assert result["2.0.1 Method"] == "heading" and result["1.1 考察"] == "heading"
+    # 番号付きの箇条書き（「1. 」）と、番号で始まる文は見出しにしない
+    result = kinds(mincho_body(), block("1. 項目です", 300, 310), block("3 件の文書を評価した。", 330, 340))
+    assert result["1. 項目です"] == "paragraph" and result["3 件の文書を評価した。"] == "paragraph"
+
+
+def test_sans_line_in_serif_body_is_heading():
+    sans = TextBlock(page=1, text="関連研究", bbox=(80.0, 300.0, 150.0, 310.0), font_size=10.0, font_name="GothicBBB-Medium", bold=False)
+    assert kinds(sans, mincho_body())["関連研究"] == "heading"  # 番号なし（\section*）でも、本文と違う書体なら見出し
+    # 本文がサンセリフの文書では、書体の違いを手がかりにしない
+    sans_body = TextBlock(page=1, text=BODY * 3, bbox=(80.0, 60.0, 515.0, 160.0), font_size=10.0, font_name="NimbusSanL-Regu", bold=False)
+    assert kinds(sans, sans_body)["関連研究"] == "paragraph"
+
+
+def test_numbered_heading_at_top_is_not_header():
+    assert kinds(block("1.1 考察", 40, 50), block(BODY, 90, 120))["1.1 考察"] == "heading"
