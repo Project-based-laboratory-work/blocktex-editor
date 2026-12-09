@@ -243,3 +243,9 @@ def test_wrapped_cells_are_not_split(tmp_path):
     assert [len(row) for row in one_column.cells] == [2, 2, 2] and len(one_column.cells) == 3
     assert "\n" in one_column.cells[1][1]
     assert len(two_columns.cells) == 2  # 両方の列が同じ高さで折り返していても、行に分けない
+
+
+def test_mono_and_math_ratios(pages):
+    blocks = [b for page in pages for b in page.text_blocks]
+    assert all(0.0 <= b.mono_ratio <= 1.0 and 0.0 <= b.math_ratio <= 1.0 for b in blocks)
+    assert all(b.mono_ratio == 0.0 for b in blocks if "表と装飾の確認" in b.text)  # 本文の書体は等幅ではない
