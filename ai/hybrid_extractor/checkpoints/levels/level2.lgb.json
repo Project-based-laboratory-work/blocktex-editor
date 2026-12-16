@@ -1,0 +1,1 @@
+{"n_in": 15, "level": 2, "features": ["size_ratio", "rank_0", "rank_1", "rank_2", "rank_3plus", "rank_norm", "n_sizes", "ratio_to_max", "is_body_size", "bold", "gap_above", "gap_below", "two_column", "body_font", "log_len"], "model": "lgbm", "rounds": 82}
