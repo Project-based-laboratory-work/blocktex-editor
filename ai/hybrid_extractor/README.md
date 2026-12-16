@@ -54,6 +54,16 @@ python -m pytest hybrid_extractor
 cd hybrid_extractor/sample_data && uplatex sample.tex && uplatex sample.tex && dvipdfmx sample.dvi
 ```
 
+### 学習済みの重みで実行
+
+[GitHub Releases の ens5c](https://github.com/Project-based-laboratory-work/blocktex-editor/releases/tag/hybrid-extractor-ens5c) から重みを取得できる。展開先には `checkpoints/` が作られる。すでに同名の重みがある場合は、展開前に別の場所へ退避する。
+
+```bash
+# ai/ で実行
+tar -xzf /path/to/hybrid-extractor-ens5c.tar.gz -C hybrid_extractor
+python -m hybrid_extractor.operator_rules input.pdf out.labeled.json --ai
+```
+
 ## ファイル
 
 | ファイル | 内容 |
