@@ -52,6 +52,28 @@ ai/*/checkpoints/
 ai/models/**/*.pt
 ai/out/
 
+# hybrid_extractor の既定の推論に使う ens5c の重みと設定
+!/ai/hybrid_extractor/checkpoints/
+/ai/hybrid_extractor/checkpoints/**
+!/ai/hybrid_extractor/checkpoints/boundary.lgb
+!/ai/hybrid_extractor/checkpoints/boundary.lgb.json
+!/ai/hybrid_extractor/checkpoints/inline_math.pt
+!/ai/hybrid_extractor/checkpoints/inline_student.pt
+!/ai/hybrid_extractor/checkpoints/labels/
+!/ai/hybrid_extractor/checkpoints/labels/*.lgb
+!/ai/hybrid_extractor/checkpoints/labels/*.lgb.json
+!/ai/hybrid_extractor/checkpoints/labels/ensemble.json
+!/ai/hybrid_extractor/checkpoints/levels/
+!/ai/hybrid_extractor/checkpoints/levels/*.lgb
+!/ai/hybrid_extractor/checkpoints/levels/*.lgb.json
+!/ai/hybrid_extractor/checkpoints/levels/transitions.json
+!/ai/hybrid_extractor/checkpoints/members/
+!/ai/hybrid_extractor/checkpoints/members/hard/
+!/ai/hybrid_extractor/checkpoints/members/hard2/
+!/ai/hybrid_extractor/checkpoints/members/*/labels/
+!/ai/hybrid_extractor/checkpoints/members/*/labels/*.lgb
+!/ai/hybrid_extractor/checkpoints/members/*/labels/*.lgb.json
+
 # web/ のビルド成果物（tsc の出力）
 web/js/
 ai/probe/*.json
