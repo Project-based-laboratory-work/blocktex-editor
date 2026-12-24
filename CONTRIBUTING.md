@@ -38,7 +38,7 @@ PRを作成（またはreopen、draftからReady for reviewに変更）すると
 ### 1. イメージをビルドする（初回のみ）
 
 ```bash
-docker build -t blocktex-tex -f docker/tex.Dockerfile docker/
+docker build -t retex-tex -f docker/tex.Dockerfile docker/
 ```
 
 TeX Liveのダウンロードがあるため、初回は数分〜十数分かかる。

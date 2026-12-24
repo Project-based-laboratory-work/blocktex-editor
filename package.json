@@ -1,5 +1,5 @@
 {
-  "name": "blocktex-editor",
+  "name": "retex",
   "private": true,
   "scripts": {
     "build": "tsc",

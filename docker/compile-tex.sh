@@ -3,7 +3,7 @@
 # 使い方: docker/compile-tex.sh path/to/main.tex
 set -euo pipefail
 
-image=blocktex-tex
+image=retex-tex
 
 if [ $# -ne 1 ]; then
   echo "usage: $0 <path/to/file.tex>" >&2
